@@ -10,6 +10,7 @@ import ReactFlow, {
 import 'reactflow/dist/style.css';
 import DynamicNode from './components/DynamicNode';
 import { getLevelById } from './data/presetLevels';
+import { stripForExport } from './utils/levelValidator';
 
 const nodeTypes = { dynamicNode: DynamicNode };
 
@@ -208,6 +209,7 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
 
   // Toast feedback for invalid connections / actions
   const [toast, setToast] = useState(null);
+  const [copiedJson, setCopiedJson] = useState(false);
   const toastTimerRef = useRef(null);
 
   const showToast = useCallback((message, tone = 'error') => {
@@ -215,6 +217,29 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(null), 3200);
   }, []);
+
+  const handleExportLevelJson = useCallback(async () => {
+    const formatted = JSON.stringify(stripForExport(levelConfig), null, 2);
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(formatted);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = formatted;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      setCopiedJson(true);
+      showToast('Lab JSON copied to clipboard — ready to paste into presetLevels.js!', 'info');
+      setTimeout(() => setCopiedJson(false), 2200);
+    } catch {
+      showToast('Clipboard access blocked. Try exporting from the Lab Hub.', 'error');
+    }
+  }, [levelConfig, showToast]);
 
   useEffect(() => {
     return () => {
@@ -578,6 +603,19 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
           >
             🎯 Outcomes
           </button>
+          {levelConfig.isCustom && (
+            <button
+              type="button"
+              onClick={handleExportLevelJson}
+              className={`px-3 py-1.5 rounded border text-[11px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
+                copiedJson
+                  ? 'bg-emerald-950 border-emerald-400 text-emerald-300'
+                  : 'bg-emerald-950/60 hover:bg-emerald-900/80 text-emerald-300 border-emerald-500/40'
+              }`}
+            >
+              {copiedJson ? '✓ Copied' : '📋 Export JSON'}
+            </button>
+          )}
         </div>
 
         {/* Live Telemetry & Phase Control */}

@@ -1,119 +1,8 @@
 export const presetLevels = [
   {
-    id: 'cloud-tutorial',
-    topic: 'Cloud Architecture',
-    title: 'Level 0: First Digital Rush',
-    difficulty: 'Beginner',
-    budget: 500,
-    durationSeconds: 60,
-    baseTraffic: 60,
-    peakTraffic: 560,
-    trafficUnit: 'RPS',
-    accentColor: 'cyan',
-    storyBriefing:
-      'Agent, welcome to your first major crisis! A sudden wave of eager visitors has just flooded our brand-new startup website. Error logs are scrolling across executive monitors, and management is staring directly at you for answers. Deploy a Load Balancer to direct incoming digital traffic and wire up Virtual Machines (VMs) to process the workload. Keep your total capacity safely above the rising traffic surge for 60 seconds, or explain to a very upset CEO why the site crashed!',
-    objective:
-      'Deploy 1 Load Balancer ($100) and connect at least 2 Virtual Machines ($50 each) from its bottom output ports to the VMs’ top input ports. Stay within your $500 budget and survive the 60-second surge peaking at 560 RPS.',
-    hint:
-      '1 Load Balancer (400 RPS) connected to 2 VMs (100 RPS each) gives you 600 RPS of active capacity — enough to outlast the 560 RPS peak! Remember: unlinked nodes contribute 0 capacity.',
-    learningOutcomes: [
-      'Understand how web traffic (Requests Per Second) ramps up over time and pressures server stability.',
-      'Explain the foundational role of Load Balancers in routing and distributing incoming requests.',
-      'Calculate active system capacity from wired Virtual Machines (VMs) and avoid unlinked idle hardware.',
-      'Distinguish between pre-deployment (100% refund) and live incident (50% refund) scaling decisions.',
-    ],
-    theory: {
-      analogy: {
-        title: 'The Busy Restaurant',
-        summary:
-          'Imagine your web application as a popular restaurant experiencing a sudden Friday-night rush of hungry customers.',
-        details: [
-          'Every incoming HTTP request is a customer walking through the front door expecting a meal (a web page or API response) within a couple of seconds.',
-          'The Load Balancer is the Host standing at the podium. The Host does not cook food — instead, they greet customers and seat them evenly across open tables so no single kitchen station gets buried.',
-          'Each Virtual Machine (VM) is a Chef working in the kitchen. One chef can prepare a fixed number of dishes per second. Hire enough chefs AND make sure the Host knows they are on shift (connected by cables), or customers walk out angry.',
-        ],
-        keyTakeaway:
-          'A Host with no chefs serves zero meals, and chefs sitting in the back with no Host routing guests to them do zero useful work. Both tiers must be wired together.',
-      },
-      coreConcept: {
-        title: 'Two-Tier Horizontal Routing',
-        summary:
-          'Web services survive spikes by placing a traffic-routing layer in front of interchangeable worker servers — a pattern called horizontal scaling.',
-        details: [
-          'When a user hits your domain, the request lands on a Tier 1 Load Balancer first. It inspects backend health and forwards the request to one of its connected Tier 2 Virtual Machines using algorithms like Round Robin or Least Connections.',
-          'Instead of buying one impossibly expensive supercomputer (vertical scaling), cloud teams run multiple identical VMs in parallel. Adding capacity simply means spinning up another VM and registering it behind the Load Balancer.',
-          'In this lab, capacity is strictly graph-driven: a Load Balancer only counts once it routes to at least one VM, and a VM only counts once it receives traffic from a Load Balancer. Total active capacity equals the sum of all active Tier 1 and Tier 2 capacities.',
-        ],
-        keyTakeaway:
-          'Traffic enters Tier 1 → distributes across bottom output ports → processes on Tier 2. Unwired hardware is dead budget.',
-      },
-      componentsGuide: {
-        title: 'Hardware Roles & Cost Trade-offs',
-        summary:
-          'Balance routing throughput against worker compute while respecting port limits and your starting budget.',
-        items: [
-          {
-            typeId: 'lb',
-            role: 'Tier 1 Entry Router (Traffic Host)',
-            tradeoff:
-              'High cost ($100) but unlocks 400 RPS of routing capacity and 3 downstream output ports. Essential anchor for every VM cluster.',
-          },
-          {
-            typeId: 'vm',
-            role: 'Tier 2 Compute Worker (Kitchen Chef)',
-            tradeoff:
-              'Low cost ($50) and adds 100 RPS of processing capacity per linked unit. Easy to scale incrementally, but useless unless plugged into an LB output port.',
-          },
-        ],
-        keyTakeaway:
-          'With 1 LB ($100) and 2 VMs ($100) you spend only $200 to achieve 600 RPS (3 RPS per dollar!). Adding a 3rd VM gives comfortable headroom.',
-      },
-      bottleneckRule: {
-        title: 'Capacity Exhaustion & The 5-Second SLA Window',
-        summary:
-          'Your architecture fails if incoming demand exceeds active wired capacity for more than 5 consecutive seconds.',
-        threshold: 'Traffic > Active System Capacity for > 5 seconds',
-        whyItHappens: [
-          'When Requests Per Second (RPS) exceed what your wired nodes can process, incoming requests pile up in memory queues.',
-          'Wait times spike above acceptable SLA latency (>999 ms), clients time out and retry, and the retry storm accelerates the crash.',
-          'Watch the live load bar on every node: green/cyan (<75%) is healthy, amber (75–100%) means you are nearing saturation, and pulsing red (>100%) means the SLA countdown has started.',
-        ],
-        prevention:
-          'Always keep a 10–20% capacity buffer above peakTraffic (560 RPS). If you ever see red during LIVE traffic, immediately deploy and wire an extra VM — live edits work!',
-      },
-    },
-    nodeTypes: [
-      {
-        typeId: 'lb',
-        label: 'Load Balancer',
-        icon: '⚖️',
-        color: 'purple',
-        cost: 100,
-        capacity: 400,
-        tier: 1,
-        maxOutputs: 3,
-        unit: 'RPS',
-        shortRole: 'Distributes incoming traffic across up to 3 VMs.',
-      },
-      {
-        typeId: 'vm',
-        label: 'Virtual Machine',
-        icon: '🖥️',
-        color: 'cyan',
-        cost: 50,
-        capacity: 100,
-        tier: 2,
-        maxOutputs: 0,
-        unit: 'RPS',
-        shortRole: 'Processes application requests routed from an LB.',
-      },
-    ],
-  },
-
-  {
     id: 'cloud-data-spike',
     topic: 'Cloud Architecture',
-    title: 'Level 1: Data Spike',
+    title: 'Load Balancing & Traffic Spikes',
     difficulty: 'Intermediate',
     budget: 300,
     durationSeconds: 60,
@@ -217,6 +106,136 @@ export const presetLevels = [
         maxOutputs: 0,
         unit: 'RPS',
         shortRole: 'Compute node that activates its connected Load Balancer.',
+      },
+    ],
+  },
+
+  {
+    id: 'db-query-caching',
+    topic: 'Database Systems',
+    title: 'Query Caching & Index Optimization',
+    difficulty: 'Beginner',
+    budget: 750,
+    durationSeconds: 60,
+    baseTraffic: 100,
+    peakTraffic: 850,
+    trafficUnit: 'QPS',
+    accentColor: 'indigo',
+    storyBriefing:
+      'Your e-commerce catalog is slowing to a crawl during a flash sale! Every user search hits the database layer, pushing demand up to 850 queries per second (QPS). Without smart caching and sharded database capacity, repeated reads slam into disk I/O limits and freeze checkout. Deploy a 3-tier pipeline — Query Router, Redis Cache, and Indexed SQL DB — and keep every SQL instance safely at or below 250 QPS.',
+    objective:
+      'Build a complete 3-tier pipeline (Query Router → Redis Cache → Indexed SQL DB) within your $750 budget, deliver ≥ 850 QPS total capacity, and keep every Indexed SQL DB at or below 250 QPS load.',
+    hint:
+      'Each Redis Cache forwards 125 QPS of miss/write load downstream. Wiring 3 caches into 1 Indexed SQL DB creates 375 QPS (> 250 limit = disk I/O saturation!). Deploy 2 Indexed SQL DBs ($200 each) and split your caches evenly across them.',
+    learningOutcomes: [
+      'Contrast sub-millisecond in-memory cache hits (Redis) against costly persistent disk I/O reads (SQL DB).',
+      'Explain how B-Tree / Hash indexes accelerate lookups yet still cannot remove single-node write and I/O ceilings.',
+      'Calculate fan-in load from multiple cache layers into relational database instances to prevent saturation.',
+      'Design a resilient 3-tier cache-aside topology within a fixed infrastructure budget.',
+    ],
+    theory: {
+      analogy: {
+        title: 'A Librarian’s Desk vs. The Deep Archive Vault',
+        summary:
+          'Imagine hundreds of students asking the same five textbook questions right before finals week.',
+        details: [
+          'The Query Router (Tier 1) is the Front Information Desk directing every student’s question to the right study station.',
+          'Each Redis Cache (Tier 2) is a Cheat Sheet Stack kept right on the Librarian’s desk. If the answer is already copied there (a cache hit), the student gets it instantaneously in memory!',
+          'The Indexed SQL DB (Tier 3) is the Deep Archive Vault. Even with a perfectly alphabetized card catalog (an index), only so many people can walk into the vault per second before the hallway jams with disk I/O traffic.',
+        ],
+        keyTakeaway:
+          'Memory caches absorb repetitive reads, but too many cache layers funneling cache misses into a single vault still overwhelm disk I/O.',
+      },
+      coreConcept: {
+        title: 'Cache-Aside Pattern, Hit Ratios & B-Tree Indexing',
+        summary:
+          'High-throughput databases pair ultra-fast RAM caches with indexed disk storage so hot queries never touch spinning disks or SSD queues unnecessarily.',
+        details: [
+          'In the cache-aside pattern, the Query Router sends reads to Redis first. On a cache hit, Redis responds from RAM in ~0.5 ms — zero SQL execution needed. On a cache miss or write, the query falls through to the Indexed SQL DB.',
+          'B-Tree indexes turn full-table scans O(n) into logarithmic lookups O(log n), slashing CPU work per query. However, index maintenance on writes, locks, buffer-pool misses, and disk fsync latency still impose a hard single-instance ceiling.',
+          'In this lab, every active tier contributes throughput, and every Redis Cache node injects 125 QPS of worst-case miss/write demand into its parent Indexed SQL DB. Partitioning caches across 2 SQL DBs bounds disk I/O safely below 250 QPS per node.',
+        ],
+        keyTakeaway:
+          'Wire strictly top-down: Tier 1 (Query Router) → Tier 2 (Redis Cache) → Tier 3 (Indexed SQL DB). Every layer must stay linked end-to-end to contribute capacity.',
+      },
+      componentsGuide: {
+        title: 'Data Tier Roles & Cost Trade-offs',
+        summary:
+          'In-memory caching is affordable ($80), while durable indexed SQL nodes are expensive ($200) and strictly I/O-bounded.',
+        items: [
+          {
+            typeId: 'query_router',
+            role: 'Tier 1 Query Router (SQL / Cache Gateway)',
+            tradeoff:
+              'Costs $90 for 300 QPS capacity with 3 output ports. Directs read/write traffic into Redis Cache nodes.',
+          },
+          {
+            typeId: 'redis_cache',
+            role: 'Tier 2 Redis Cache (In-Memory Hit Layer)',
+            tradeoff:
+              'Low cost ($80) adding 125 QPS of fast RAM capacity. Connects down to 1 SQL DB (maxOutputs = 1), forwarding 125 QPS of cache-miss & write pressure.',
+          },
+          {
+            typeId: 'sql_db',
+            role: 'Tier 3 Indexed SQL DB (Persistent Storage)',
+            tradeoff:
+              'Highest cost ($200) for 250 QPS capacity and a strict 250 QPS maxLoadLimit. Safely absorbs up to 2 Redis Caches (250 QPS = 100%). A 3rd triggers disk I/O thrashing!',
+          },
+        ],
+        keyTakeaway:
+          'Balanced winning layout: 1 Query Router ($90) + 2 Redis Caches ($160) + 2 Indexed SQL DBs ($400) = $650 → 1,050 QPS, with each SQL DB at a cool 125/250 QPS (50%)!',
+      },
+      bottleneckRule: {
+        title: 'Disk I/O Saturation & Cache-Miss Storm (250 QPS Limit)',
+        summary:
+          'Exceeding 250 QPS of wired cache demand on a single Indexed SQL DB exhausts disk IOPS and connection pools.',
+        threshold: 'Indexed SQL DB wired load > 250 QPS (3+ Redis Caches on 1 DB)',
+        whyItHappens: [
+          'Each Redis Cache feeds 125 QPS of miss/write traffic down into its connected SQL DB.',
+          '2 Redis Caches → 1 SQL DB = 250 QPS (exact ceiling: amber high load, still healthy!).',
+          '3 Redis Caches → 1 SQL DB = 375 QPS (150% overload!). Buffer pool eviction spikes, lock contention stalls active transactions, and queries time out across the site.',
+        ],
+        prevention:
+          'Deploy at least 2 Indexed SQL DBs and never connect more than 2 Redis Caches to a single SQL instance. Watch each DB load bar stay ≤ 250/250 QPS.',
+      },
+    },
+    nodeTypes: [
+      {
+        typeId: 'query_router',
+        label: 'Query Router',
+        icon: '🔀',
+        color: 'cyan',
+        cost: 90,
+        capacity: 300,
+        tier: 1,
+        maxOutputs: 3,
+        unit: 'QPS',
+        shortRole: 'Directs queries to up to 3 Redis Cache nodes.',
+      },
+      {
+        typeId: 'redis_cache',
+        label: 'Redis Cache',
+        icon: '⚡',
+        color: 'rose',
+        cost: 80,
+        capacity: 125,
+        tier: 2,
+        maxOutputs: 1,
+        unit: 'QPS',
+        shortRole: 'Serves hot reads from RAM; forwards 125 QPS to SQL.',
+      },
+      {
+        typeId: 'sql_db',
+        label: 'Indexed SQL DB',
+        icon: '🗄️',
+        color: 'indigo',
+        cost: 200,
+        capacity: 250,
+        tier: 3,
+        maxLoadLimit: 250,
+        maxOutputs: 0,
+        unit: 'QPS',
+        shortRole: 'Persistent indexed store; I/O limit at 250 QPS.',
       },
     ],
   },
@@ -482,9 +501,9 @@ export const presetLevels = [
   },
 ];
 
-export const getLevelById = (id) =>
-  presetLevels.find((level) => level.id === id) ?? presetLevels[0];
+export const getLevelById = (id, extraLevels = []) =>
+  [...presetLevels, ...extraLevels].find((level) => level.id === id) ?? presetLevels[0];
 
-export const getUniqueTopics = () => [
-  ...new Set(presetLevels.map((level) => level.topic)),
+export const getUniqueTopics = (levels = presetLevels) => [
+  ...new Set(levels.map((level) => level.topic)),
 ];
