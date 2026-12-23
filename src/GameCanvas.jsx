@@ -1,452 +1,1298 @@
-import React, { useState, useEffect, useCallback, createContext, useContext } from 'react';
-import ReactFlow, { 
-  addEdge, 
-  Background, 
-  Controls, 
-  applyNodeChanges, 
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import ReactFlow, {
+  addEdge,
+  Background,
+  Controls,
+  applyNodeChanges,
   applyEdgeChanges,
-  Handle, 
-  Position 
+  MarkerType,
 } from 'reactflow';
 import 'reactflow/dist/style.css';
-import DatabaseNode from './DatabaseNode';
+import DynamicNode from './components/DynamicNode';
+import { getLevelById } from './data/presetLevels';
 
-// --- Global Context for Deletion ---
-const GameContext = createContext(null);
+const nodeTypes = { dynamicNode: DynamicNode };
 
-// --- Custom Nodes (Now with Selection UI) ---
-const VMNode = ({ id, selected }) => {
-  const { requestDelete } = useContext(GameContext);
-  return (
-    <div className={`w-32 h-32 border-2 rounded-lg flex flex-col items-center justify-center bg-cyan-950/80 text-cyan-300 shadow-[0_0_15px_rgba(6,182,212,0.6)] relative transition-all ${selected ? 'border-white ring-4 ring-cyan-500/50' : 'border-cyan-500'}`}>
-      {selected && (
-        <button 
-          onClick={(e) => { e.stopPropagation(); requestDelete(id, 'VM', 50); }}
-          className="absolute -top-3 -right-3 w-7 h-7 bg-red-600 hover:bg-red-500 text-white rounded-full flex items-center justify-center font-bold text-sm border-2 border-gray-900 z-50 shadow-[0_0_10px_rgba(220,38,38,0.8)] transition-transform hover:scale-110"
-        >
-          ✕
-        </button>
-      )}
-      <Handle type="target" position={Position.Top} className="w-3 h-3 bg-cyan-400 border-none" />
-      <span className="text-2xl mb-2">🖥️</span>
-      <span className="text-xs font-bold uppercase">VM</span>
-      <span className="text-[10px] text-gray-400 mt-1">100 RPS</span>
-      <Handle type="source" position={Position.Bottom} className="w-3 h-3 bg-orange-400 border-none" />
-    </div>
-  );
+const THEORY_TABS = [
+  { id: 'analogy', label: 'Analogy', icon: '💡', subtitle: 'Real-World Intuition' },
+  { id: 'coreConcept', label: 'Core Concept', icon: '🧠', subtitle: 'System Deep-Dive' },
+  { id: 'componentsGuide', label: 'Components Guide', icon: '🧩', subtitle: 'Roles & Trade-offs' },
+  { id: 'bottleneckRule', label: 'Bottleneck Rule', icon: '🚨', subtitle: 'Failure Threshold' },
+];
+
+const TIER_EDGE_COLORS = {
+  1: '#22d3ee',
+  2: '#a855f7',
+  3: '#f59e0b',
 };
 
-const LBNode = ({ id, selected }) => {
-  const { requestDelete } = useContext(GameContext);
-  return (
-    <div className={`w-32 h-32 border-2 rounded-lg flex flex-col items-center justify-center bg-purple-950/80 text-purple-300 shadow-[0_0_15px_rgba(168,85,247,0.6)] relative transition-all ${selected ? 'border-white ring-4 ring-purple-500/50' : 'border-purple-500'}`}>
-      {selected && (
-        <button 
-          onClick={(e) => { e.stopPropagation(); requestDelete(id, 'LB', 100); }}
-          className="absolute -top-3 -right-3 w-7 h-7 bg-red-600 hover:bg-red-500 text-white rounded-full flex items-center justify-center font-bold text-sm border-2 border-gray-900 z-50 shadow-[0_0_10px_rgba(220,38,38,0.8)] transition-transform hover:scale-110"
-        >
-          ✕
-        </button>
-      )}
-      <Handle type="target" position={Position.Top} id="in" className="w-3 h-3 bg-purple-400 border-none" />
-      <span className="text-2xl mb-2">⚖️</span>
-      <span className="text-xs font-bold uppercase">LB</span>
-      <span className="text-[10px] text-gray-400 mt-1">400 RPS</span>
-      <Handle type="source" position={Position.Bottom} id="out1" style={{ left: '25%' }} className="w-3 h-3 bg-purple-400 border-none" />
-      <Handle type="source" position={Position.Bottom} id="out2" style={{ left: '50%' }} className="w-3 h-3 bg-purple-400 border-none" />
-      <Handle type="source" position={Position.Bottom} id="out3" style={{ left: '75%' }} className="w-3 h-3 bg-purple-400 border-none" />
-    </div>
-  );
+const evaluateArchitecture = (nodes, edges, levelConfig, traffic, phase) => {
+  const unit = levelConfig.trafficUnit || 'RPS';
+  const nodeTypeMap = new Map(levelConfig.nodeTypes.map((nt) => [nt.typeId, nt]));
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const allTiers = [...new Set(levelConfig.nodeTypes.map((nt) => nt.tier))].sort((a, b) => a - b);
+  const minTier = allTiers[0] ?? 1;
+  const maxTier = allTiers[allTiers.length - 1] ?? 1;
+
+  // Keep only strictly tier-to-tier edges (tier N -> tier N+1)
+  const validOutgoing = new Map();
+  const validIncoming = new Map();
+  nodes.forEach((n) => {
+    validOutgoing.set(n.id, []);
+    validIncoming.set(n.id, []);
+  });
+
+  edges.forEach((e) => {
+    const src = nodeById.get(e.source);
+    const tgt = nodeById.get(e.target);
+    if (!src || !tgt) return;
+    const srcCfg = nodeTypeMap.get(src.data.typeId);
+    const tgtCfg = nodeTypeMap.get(tgt.data.typeId);
+    if (!srcCfg || !tgtCfg) return;
+    if (tgtCfg.tier === srcCfg.tier + 1) {
+      validOutgoing.get(src.id).push(e);
+      validIncoming.get(tgt.id).push(e);
+    }
+  });
+
+  // Reachability top-down (from minTier)
+  const reachableFromTop = new Set();
+  const topQueue = nodes
+    .filter((n) => nodeTypeMap.get(n.data.typeId)?.tier === minTier)
+    .map((n) => n.id);
+  topQueue.forEach((id) => reachableFromTop.add(id));
+  for (let i = 0; i < topQueue.length; i++) {
+    const curr = topQueue[i];
+    for (const e of validOutgoing.get(curr) || []) {
+      if (!reachableFromTop.has(e.target)) {
+        reachableFromTop.add(e.target);
+        topQueue.push(e.target);
+      }
+    }
+  }
+
+  // Reachability bottom-up (from maxTier)
+  const reachableFromBottom = new Set();
+  const bottomQueue = nodes
+    .filter((n) => nodeTypeMap.get(n.data.typeId)?.tier === maxTier)
+    .map((n) => n.id);
+  bottomQueue.forEach((id) => reachableFromBottom.add(id));
+  for (let i = 0; i < bottomQueue.length; i++) {
+    const curr = bottomQueue[i];
+    for (const e of validIncoming.get(curr) || []) {
+      if (!reachableFromBottom.has(e.source)) {
+        reachableFromBottom.add(e.source);
+        bottomQueue.push(e.source);
+      }
+    }
+  }
+
+  // Active nodes lie on a complete minTier -> ... -> maxTier path
+  const activeNodeIds = new Set();
+  let totalCapacity = 0;
+  nodes.forEach((n) => {
+    const cfg = nodeTypeMap.get(n.data.typeId);
+    if (!cfg) return;
+    if (reachableFromTop.has(n.id) && reachableFromBottom.has(n.id)) {
+      activeNodeIds.add(n.id);
+      totalCapacity += cfg.capacity;
+    }
+  });
+
+  // Calculate per-node load & maxLoadLimit bottleneck checks
+  const nodeLoads = {};
+  const overloadedNodeIds = new Set();
+  const bottleneckMessages = [];
+  const utilizationRatio = totalCapacity > 0 ? traffic / totalCapacity : 0;
+
+  nodes.forEach((n) => {
+    const cfg = nodeTypeMap.get(n.data.typeId);
+    if (!cfg) return;
+
+    if (typeof cfg.maxLoadLimit === 'number' && cfg.maxLoadLimit > 0) {
+      // Exact structural wired load fed by incoming valid edges (splits evenly if feeder has multiple outputs)
+      let wiredLoad = 0;
+      for (const e of validIncoming.get(n.id) || []) {
+        const src = nodeById.get(e.source);
+        const srcCfg = src ? nodeTypeMap.get(src.data.typeId) : null;
+        if (!srcCfg) continue;
+        const srcOutCount = (validOutgoing.get(src.id) || []).length || 1;
+        wiredLoad += srcCfg.capacity / srcOutCount;
+      }
+      const roundedLoad = Math.round(wiredLoad);
+      nodeLoads[n.id] = roundedLoad;
+
+      if (roundedLoad > cfg.maxLoadLimit) {
+        overloadedNodeIds.add(n.id);
+        bottleneckMessages.push(
+          `${cfg.label} overloaded: ${roundedLoad} / ${cfg.maxLoadLimit} ${cfg.unit || unit}`
+        );
+      }
+    } else if (phase === 'LIVE' || phase === 'FAILED' || phase === 'WON' || phase === 'REVIEW') {
+      if (activeNodeIds.has(n.id)) {
+        const scaled = Math.round(cfg.capacity * utilizationRatio);
+        nodeLoads[n.id] = scaled;
+        if (scaled > cfg.capacity) {
+          overloadedNodeIds.add(n.id);
+        }
+      } else {
+        nodeLoads[n.id] = 0;
+      }
+    } else {
+      // BUILD phase: show downstream count-based preview or 0
+      nodeLoads[n.id] = 0;
+    }
+  });
+
+  return {
+    totalCapacity,
+    activeNodeIds,
+    nodeLoads,
+    overloadedNodeIds,
+    bottleneckMessages,
+    hasBottleneckOverload: bottleneckMessages.length > 0,
+    minTier,
+    maxTier,
+  };
 };
 
-const nodeTypes = { vmNode: VMNode, lbNode: LBNode, dbNode: DatabaseNode };
+const formatTime = (seconds) => {
+  const safe = Math.max(0, seconds);
+  const m = Math.floor(safe / 60).toString().padStart(2, '0');
+  const s = (safe % 60).toString().padStart(2, '0');
+  return `${m}:${s}`;
+};
 
-const GameCanvas = ({ level, onExit, onNextLevel }) => {
+const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
+  const levelConfig = useMemo(
+    () => (typeof level === 'object' && level !== null ? level : getLevelById(level)),
+    [level]
+  );
+
+  const unit = levelConfig.trafficUnit || 'RPS';
+
+  const nodeTypeMap = useMemo(
+    () => new Map(levelConfig.nodeTypes.map((nt) => [nt.typeId, nt])),
+    [levelConfig]
+  );
+
+  const sortedNodeTypes = useMemo(
+    () => [...levelConfig.nodeTypes].sort((a, b) => a.tier - b.tier || b.cost - a.cost),
+    [levelConfig]
+  );
+
+  const tiers = useMemo(
+    () => [...new Set(levelConfig.nodeTypes.map((nt) => nt.tier))].sort((a, b) => a - b),
+    [levelConfig]
+  );
+
   const [phase, setPhase] = useState('BUILD');
-  const [budget, setBudget] = useState(level === 'TUTORIAL' ? 500 : level === '2' ? 1100 : 300);
-  const [timeLeft, setTimeLeft] = useState(60);
+  const [budget, setBudget] = useState(levelConfig.budget);
+  const [timeLeft, setTimeLeft] = useState(levelConfig.durationSeconds);
   const [traffic, setTraffic] = useState(0);
-  const [capacity, setCapacity] = useState(0);
+  const [peakSeen, setPeakSeen] = useState(0);
   const [latency, setLatency] = useState(0);
   const [overloadTime, setOverloadTime] = useState(0);
-  const [isGuideOpen, setIsGuideOpen] = useState(level === 'TUTORIAL');
-  const [activePage, setActivePage] = useState(1);
+  const [failureReason, setFailureReason] = useState('');
   const [showHint, setShowHint] = useState(false);
+
   const [nodes, setNodes] = useState([]);
   const [edges, setEdges] = useState([]);
-  const [isDbOverloaded, setIsDbOverloaded] = useState(false);
 
-  // New modal states for What To Do and Learning Outcomes
-  const [isWhatToDoOpen, setIsWhatToDoOpen] = useState(false);
+  // Modals — Theory Deck opens BEFORE simulation starts
+  const [isTheoryOpen, setIsTheoryOpen] = useState(true);
+  const [activeTheoryTab, setActiveTheoryTab] = useState('analogy');
+  const [visitedTabs, setVisitedTabs] = useState(() => new Set(['analogy']));
+  const [isMissionOpen, setIsMissionOpen] = useState(false);
   const [isOutcomesOpen, setIsOutcomesOpen] = useState(false);
 
-  // Dynamic Manual Tabs based on current Level
-  const MANUAL_TABS = [
-    { id: 1, label: 'Introduction', locked: false },
-    { id: 2, label: 'Core Hardware', locked: false },
-    { id: 3, label: 'Database Scaling', locked: level !== '2', unlockHint: 'Unlocks in Level 2: Data Persistence.' },
-    { id: 4, label: 'Cyber Security', locked: true, unlockHint: 'Unlocks in Level 3: DDoS Mitigation.' },
-  ];
+  // Toast feedback for invalid connections / actions
+  const [toast, setToast] = useState(null);
+  const toastTimerRef = useRef(null);
 
-  const resetLevel = useCallback(() => {
-    setPhase('BUILD');
-    setBudget(level === 'TUTORIAL' ? 500 : level === '2' ? 1100 : 300);
-    setTimeLeft(60);
-    setTraffic(0);
-    setCapacity(0);
-    setLatency(0);
-    setOverloadTime(0);
-    setIsDbOverloaded(false);
-    setNodes([]);
-    setEdges([]);
-    setShowHint(false);
-  }, [level]);
+  const showToast = useCallback((message, tone = 'error') => {
+    setToast({ message, tone });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 3200);
+  }, []);
 
-  useEffect(() => { resetLevel(); }, [level, resetLevel]);
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
-  // --- Deletion & Refund Engine ---
-  const requestDelete = useCallback((id, type, cost) => {
-    if (phase !== 'BUILD' && phase !== 'LIVE') return;
-    
-    setNodes((nds) => nds.filter((n) => n.id !== id));
-    setEdges((eds) => eds.filter((e) => e.source !== id && e.target !== id));
-    
-    setBudget((prev) => {
-      if (phase === 'BUILD') return prev + cost;
-      if (phase === 'LIVE') return prev + (cost / 2);
-      return prev;
-    });
-  }, [phase]);
+  const resetLevel = useCallback(
+    (openTheory = false) => {
+      setPhase('BUILD');
+      setBudget(levelConfig.budget);
+      setTimeLeft(levelConfig.durationSeconds);
+      setTraffic(0);
+      setPeakSeen(0);
+      setLatency(0);
+      setOverloadTime(0);
+      setFailureReason('');
+      setNodes([]);
+      setEdges([]);
+      setShowHint(false);
+      setToast(null);
+      if (openTheory) {
+        setIsTheoryOpen(true);
+        setActiveTheoryTab('analogy');
+        setVisitedTabs(new Set(['analogy']));
+      }
+    },
+    [levelConfig]
+  );
 
-  const onNodesChange = useCallback((changes) => setNodes((nds) => applyNodeChanges(changes, nds)), []);
-  const onEdgesChange = useCallback((changes) => setEdges((eds) => applyEdgeChanges(changes, eds)), []);
-  
-  const onConnect = useCallback((params) => {
-    setEdges((eds) => {
-      const isPortBusy = eds.some(e => e.source === params.source && e.sourceHandle === params.sourceHandle);
-      if (isPortBusy) return eds;
-      return addEdge({ ...params, animated: true, style: { stroke: '#06b6d4', strokeWidth: 2 } }, eds);
+  const selectTheoryTab = useCallback((tabId) => {
+    setActiveTheoryTab(tabId);
+    setVisitedTabs((prev) => {
+      if (prev.has(tabId)) return prev;
+      const next = new Set(prev);
+      next.add(tabId);
+      return next;
     });
   }, []);
 
-  // --- MASTER GRAPH TRAVERSAL & CAPACITY LOGIC ---
-  useEffect(() => {
-    let activeCapacity = 0;
-    const dbLoads = {};
-    let dbBottleneckDetected = false;
+  // --- Deletion & Refund Engine ---
+  const requestDelete = useCallback(
+    (id, _typeId, cost) => {
+      if (phase !== 'BUILD' && phase !== 'LIVE') return;
+      const refund = phase === 'BUILD' ? cost : Math.floor(cost / 2);
 
-    const activeVMs = new Set();
-    edges.forEach(edge => {
-      const source = nodes.find(n => n.id === edge.source);
-      const target = nodes.find(n => n.id === edge.target);
-      if (source?.type === 'lbNode' && target?.type === 'vmNode') {
-        activeVMs.add(target.id);
+      setNodes((nds) => nds.filter((n) => n.id !== id));
+      setEdges((eds) => eds.filter((e) => e.source !== id && e.target !== id));
+      setBudget((prev) => prev + refund);
+      showToast(
+        phase === 'BUILD'
+          ? `Removed node — 100% refund (+$${refund}).`
+          : `Removed node live — 50% refund (+$${refund}).`,
+        'info'
+      );
+    },
+    [phase, showToast]
+  );
+
+  const onNodesChange = useCallback((changes) => setNodes((nds) => applyNodeChanges(changes, nds)), []);
+  const onEdgesChange = useCallback((changes) => setEdges((eds) => applyEdgeChanges(changes, eds)), []);
+
+  // Strict tier-to-tier connection enforcement (tier 1 -> tier 2 -> tier 3)
+  const onConnect = useCallback(
+    (params) => {
+      if (phase === 'WON' || phase === 'FAILED' || phase === 'REVIEW') return;
+      if (params.source === params.target) {
+        showToast('A node cannot connect to itself.', 'error');
+        return;
       }
-    });
 
-    activeVMs.forEach(vmId => {
-      const vmToDbEdge = edges.find(e => e.source === vmId);
-      const targetDb = vmToDbEdge ? nodes.find(n => n.id === vmToDbEdge.target) : null;
+      const sourceNode = nodes.find((n) => n.id === params.source);
+      const targetNode = nodes.find((n) => n.id === params.target);
+      if (!sourceNode || !targetNode) return;
 
-      if (level === '2') {
-        if (targetDb && targetDb.type === 'dbNode') {
-          activeCapacity += 100;
-          dbLoads[targetDb.id] = (dbLoads[targetDb.id] || 0) + 100;
-          
-          if (dbLoads[targetDb.id] > 250) {
-            dbBottleneckDetected = true;
-          }
-        }
-      } else {
-        activeCapacity += 100; 
+      const sourceCfg = nodeTypeMap.get(sourceNode.data.typeId);
+      const targetCfg = nodeTypeMap.get(targetNode.data.typeId);
+      if (!sourceCfg || !targetCfg) return;
+
+      const highestTier = Math.max(...tiers);
+
+      if (sourceCfg.maxOutputs === 0 || sourceCfg.tier === highestTier) {
+        showToast(
+          `Tier ${sourceCfg.tier} (${sourceCfg.label}) is the final tier — nothing connects below it.`,
+          'error'
+        );
+        return;
       }
-    });
 
-    const connectedLbs = new Set(edges.map(e => e.source).filter(id => nodes.find(n => n.id === id)?.type === 'lbNode'));
-    activeCapacity += (connectedLbs.size * 400);
+      if (targetCfg.tier !== sourceCfg.tier + 1) {
+        const expectedTier = sourceCfg.tier + 1;
+        const expectedNames = levelConfig.nodeTypes
+          .filter((nt) => nt.tier === expectedTier)
+          .map((nt) => nt.label)
+          .join(' / ');
+        showToast(
+          `Invalid cable: Tier ${sourceCfg.tier} (${sourceCfg.label}) can only connect down to Tier ${expectedTier} (${expectedNames}).`,
+          'error'
+        );
+        return;
+      }
 
-    setCapacity(activeCapacity);
-    setIsDbOverloaded(dbBottleneckDetected);
-
-    setNodes(nds => {
-      let hasChanged = false;
-      const updated = nds.map(node => {
-        if (node.type === 'dbNode') {
-          const newLoad = dbLoads[node.id] || 0;
-          if (node.data?.currentLoad !== newLoad) {
-            hasChanged = true;
-            return { ...node, data: { ...node.data, currentLoad: newLoad } };
-          }
+      setEdges((eds) => {
+        const isDuplicatePair = eds.some(
+          (e) => e.source === params.source && e.target === params.target
+        );
+        if (isDuplicatePair) {
+          showToast('These two nodes are already connected.', 'warning');
+          return eds;
         }
-        return node;
+
+        const isPortBusy = eds.some(
+          (e) => e.source === params.source && e.sourceHandle === params.sourceHandle
+        );
+        if (isPortBusy) {
+          showToast(
+            `${sourceCfg.label} output port is already occupied. Use another bottom port!`,
+            'warning'
+          );
+          return eds;
+        }
+
+        const strokeColor = TIER_EDGE_COLORS[sourceCfg.tier] ?? '#22d3ee';
+        return addEdge(
+          {
+            ...params,
+            animated: true,
+            style: { stroke: strokeColor, strokeWidth: 2.5 },
+            markerEnd: { type: MarkerType.ArrowClosed, color: strokeColor, width: 16, height: 16 },
+          },
+          eds
+        );
       });
-      return hasChanged ? updated : nds;
+    },
+    [nodes, nodeTypeMap, tiers, levelConfig.nodeTypes, phase, showToast]
+  );
+
+  const onEdgeDoubleClick = useCallback(
+    (_event, edge) => {
+      if (phase !== 'BUILD' && phase !== 'LIVE') return;
+      setEdges((eds) => eds.filter((e) => e.id !== edge.id));
+      showToast('Cable disconnected.', 'info');
+    },
+    [phase, showToast]
+  );
+
+  // Live graph evaluation
+  const evaluation = useMemo(
+    () => evaluateArchitecture(nodes, edges, levelConfig, traffic, phase),
+    [nodes, edges, levelConfig, traffic, phase]
+  );
+
+  const capacity = evaluation.totalCapacity;
+  const isPaused = isTheoryOpen || isMissionOpen || isOutcomesOpen;
+
+  // Inject live metrics & callbacks into React Flow node data without setNodes loops
+  const nodesWithMetrics = useMemo(() => {
+    const canDelete = phase === 'BUILD' || phase === 'LIVE';
+    const refundLabel = phase === 'BUILD' ? 'Refund 100%' : 'Refund 50%';
+    return nodes.map((node) => {
+      const cfg = nodeTypeMap.get(node.data.typeId);
+      if (!cfg) return node;
+      const refundAmount = phase === 'BUILD' ? cfg.cost : Math.floor(cfg.cost / 2);
+      return {
+        ...node,
+        data: {
+          ...node.data,
+          ...cfg,
+          currentLoad: evaluation.nodeLoads[node.id] ?? 0,
+          isActive: evaluation.activeNodeIds.has(node.id),
+          isOverloaded: evaluation.overloadedNodeIds.has(node.id),
+          refundAmount,
+          refundLabel,
+          canDelete,
+          onDelete: requestDelete,
+        },
+      };
     });
-  }, [edges, level]);
+  }, [nodes, nodeTypeMap, evaluation, phase, requestDelete]);
 
+  // Simulation loop
   useEffect(() => {
-    let loop;
-    if (phase === 'LIVE' && !isGuideOpen && !isWhatToDoOpen && !isOutcomesOpen) {
-      loop = setInterval(() => {
-        setTimeLeft((prev) => {
-          if (prev <= 1) { setPhase('WON'); return 0; }
-          return prev - 1;
-        });
+    if (phase !== 'LIVE' || isPaused) return;
 
-        const timeElapsed = 60 - timeLeft;
-        const newTraffic = level === 'TUTORIAL' 
-          ? Math.floor(Math.random() * 20) + Math.floor(timeElapsed * 9.6)
-          : Math.floor(Math.random() * 50) + Math.floor(timeElapsed * 18.0);
-          
-        setTraffic(newTraffic);
-
-        if ((newTraffic > capacity && newTraffic > 0) || isDbOverloaded) {
-          setLatency(999);
-          setOverloadTime((prev) => {
-            if (prev >= 5) { setPhase('FAILED'); return prev; }
-            return prev + 1;
-          });
-        } else if (capacity > 0) {
-          setOverloadTime(0);
-          const loadRatio = newTraffic / capacity;
-          setLatency(loadRatio > 0.8 ? Math.floor(200 + Math.random() * 100) : Math.floor(20 + Math.random() * 30));
-        } else if (newTraffic > 0 && capacity === 0) {
-          setLatency(999);
-          setPhase('FAILED');
+    const loop = setInterval(() => {
+      setTimeLeft((prev) => {
+        if (prev <= 1) {
+          setPhase('WON');
+          return 0;
         }
-      }, 1000);
-    }
-    return () => clearInterval(loop);
-  }, [phase, timeLeft, capacity, isGuideOpen, isWhatToDoOpen, isOutcomesOpen, level]);
+        return prev - 1;
+      });
 
-  const buyNode = (type, cost) => {
-    if (budget >= cost && (phase === 'BUILD' || phase === 'LIVE')) {
-      setBudget(budget - cost);
-      
-      let nodeTypeStr = 'vmNode';
-      if (type === 'LB') nodeTypeStr = 'lbNode';
-      if (type === 'DB') nodeTypeStr = 'dbNode';
+      const elapsed = levelConfig.durationSeconds - timeLeft;
+      const progress = Math.min(1, Math.max(0, elapsed / Math.max(1, levelConfig.durationSeconds)));
+      const span = levelConfig.peakTraffic - levelConfig.baseTraffic;
+      const jitterRange = Math.max(8, Math.round(levelConfig.peakTraffic * 0.03));
+      const jitter = Math.floor(Math.random() * jitterRange) - Math.floor(jitterRange / 2);
+      const rawTraffic = Math.round(levelConfig.baseTraffic + span * progress + jitter);
+      const newTraffic = Math.max(levelConfig.baseTraffic, Math.min(levelConfig.peakTraffic, rawTraffic));
+
+      setTraffic(newTraffic);
+      setPeakSeen((prev) => Math.max(prev, newTraffic));
+
+      const capacityExceeded = newTraffic > capacity && newTraffic > 0;
+      const bottleneckHit = evaluation.hasBottleneckOverload;
+
+      if (capacity === 0 && newTraffic > 0) {
+        setLatency(999);
+        setFailureReason(
+          `No complete Tier ${evaluation.minTier} → Tier ${evaluation.maxTier} path was wired, leaving 0 ${unit} active capacity.`
+        );
+        setPhase('FAILED');
+      } else if (capacityExceeded || bottleneckHit) {
+        setLatency(999);
+        setOverloadTime((prev) => {
+          if (prev >= 5) {
+            setFailureReason(
+              bottleneckHit
+                ? `Bottleneck limit breached: ${evaluation.bottleneckMessages[0]}`
+                : `Demand (${newTraffic} ${unit}) exceeded active capacity (${capacity} ${unit}).`
+            );
+            setPhase('FAILED');
+            return prev;
+          }
+          return prev + 1;
+        });
+      } else {
+        setOverloadTime(0);
+        const loadRatio = newTraffic / Math.max(1, capacity);
+        setLatency(
+          loadRatio > 0.85
+            ? Math.floor(180 + Math.random() * 90)
+            : Math.floor(18 + Math.random() * 28)
+        );
+      }
+    }, 1000);
+
+    return () => clearInterval(loop);
+  }, [phase, isPaused, timeLeft, capacity, evaluation, levelConfig, unit]);
+
+  // Spawn node in a clean row by tier
+  const buyNode = useCallback(
+    (nodeType) => {
+      if (phase !== 'BUILD' && phase !== 'LIVE') return;
+      if (budget < nodeType.cost) return;
+
+      setBudget((prev) => prev - nodeType.cost);
+
+      const tierIndex = tiers.indexOf(nodeType.tier);
+      const existingInTier = nodes.filter(
+        (n) => nodeTypeMap.get(n.data.typeId)?.tier === nodeType.tier
+      ).length;
 
       const newNode = {
-        id: `${type}-${Date.now()}`,
-        type: nodeTypeStr,
-        position: { x: Math.random() * 200 + 200, y: Math.random() * 100 + 50 },
-        data: { 
-          label: type,
-          currentLoad: 0,
-          onDelete: (id) => requestDelete(id, type, cost)
-        }
+        id: `${nodeType.typeId}-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        type: 'dynamicNode',
+        position: {
+          x: 80 + existingInTier * 245,
+          y: 40 + tierIndex * 220,
+        },
+        data: {
+          typeId: nodeType.typeId,
+        },
       };
       setNodes((nds) => [...nds, newNode]);
-    }
+    },
+    [phase, budget, tiers, nodes, nodeTypeMap]
+  );
+
+  const activeTabIndex = THEORY_TABS.findIndex((t) => t.id === activeTheoryTab);
+  const visitedCount = visitedTabs.size;
+  const theory = levelConfig.theory;
+
+  const startLiveSimulation = () => {
+    setFailureReason('');
+    setOverloadTime(0);
+    setPeakSeen(0);
+    setPhase('LIVE');
   };
-
-  const formatTime = (seconds) => {
-    const m = Math.floor(seconds / 60).toString().padStart(2, '0');
-    const s = (seconds % 60).toString().padStart(2, '0');
-    return `${m}:${s}`;
-  };
-
-  const activeTab = MANUAL_TABS.find((tab) => tab.id === activePage) ?? MANUAL_TABS[0];
-
-  // Level-specific Content Generators with Unique Objectives
-  const getLevelStory = () => {
-    if (level === 'TUTORIAL') {
-      return {
-        title: "Level 0: The First Digital Rush",
-        story: "Agent, welcome to your first major crisis! A sudden, massive wave of eager visitors has just flooded our brand-new startup website. Our servers are currently blinking red, angry error logs are scrolling across executive monitors, and management is staring directly at you for answers. Your mission is simple yet critical: deploy a Load Balancer to direct the incoming digital traffic and hook up Virtual Machines (VMs) to process the workload. Keep your system capacity safely above the incoming traffic spike for 60 seconds, or prepare to explain to a very upset CEO why the site crashed!",
-        objective: "Deploy 1 Load Balancer, connect at least 2 Virtual Machines from its bottom ports to the VMs' top ports, stay within your $500 budget, and survive the 60-second traffic surge!"
-      };
-    } else if (level === '2') {
-      return {
-        title: "Level 2: The Data Persistence Challenge",
-        story: "We survived the basic traffic waves, but now our users are creating accounts, uploading files, and making purchases, which means our architecture requires persistent data storage. Enter PostgreSQL databases! However, there is a sinister catch: single databases have a strict processing limit and will choke if overloaded. You must deploy multiple databases, carefully distribute your Virtual Machines across them, and ensure no single database exceeds its threshold. Architect a bulletproof, split-database system to survive this ultimate operational test!",
-        objective: "Manage your $1100 budget, deploy multiple PostgreSQL databases ($400 each), route VM output cables into their top handles, and keep every database load at or below 250 RPS for 60 seconds."
-      };
-    } else {
-      return {
-        title: "Level 1: Scaling the Infrastructure",
-        story: "The word is out, and our traffic numbers are multiplying faster than our engineering team can blink! A single Load Balancer and a couple of VMs simply won't cut it against these heavy corporate traffic surges. You need to expand your network topology by deploying multiple Load Balancers and an interconnected grid of Virtual Machines. Manage your budget carefully, route your cables from bottom handles to top handles cleanly, and survive the aggressive traffic spikes without going completely broke!",
-        objective: "Utilize your $300 starting budget to deploy multiple Load Balancers and an expanded grid of Virtual Machines, matching total system capacity to fast-climbing corporate traffic spikes."
-      };
-    }
-  };
-
-  const getLevelOutcomes = () => {
-    if (level === 'TUTORIAL') {
-      return [
-        "Understand how web traffic (Requests Per Second) fluctuates and impacts server stability.",
-        "Learn the foundational role of Load Balancers in routing and distributing incoming digital traffic.",
-        "Discover how Virtual Machines (VMs) provide the processing capacity needed to keep a web service alive."
-      ];
-    } else if (level === '2') {
-      return [
-        "Comprehend database bottlenecks, I/O limits, and the critical 250 RPS processing constraint.",
-        "Learn how to partition and split traffic loads across multiple database instances to prevent crashes.",
-        "Master system-wide resilience by designing multi-tier architectures that handle data persistence."
-      ];
-    } else {
-      return [
-        "Master multi-tier hardware deployment and strict cable routing rules in distributed networks.",
-        "Learn how to scale horizontal architecture efficiently when traffic outgrows single-node limits.",
-        "Balance strict budget constraints against performance demands under high-pressure scenarios."
-      ];
-    }
-  };
-
-  const storyData = getLevelStory();
-  const outcomesList = getLevelOutcomes();
 
   return (
     <div className="flex flex-col h-screen w-full bg-gray-950 text-white font-mono relative overflow-hidden">
-      
+      {/* Overload Countdown Banner */}
       {overloadTime > 0 && phase === 'LIVE' && (
-        <div className="absolute top-24 left-1/2 transform -translate-x-1/2 z-40 bg-red-600/90 border-2 border-red-400 text-white px-8 py-3 rounded-full font-black uppercase tracking-widest animate-bounce shadow-[0_0_30px_rgba(220,38,38,0.8)] backdrop-blur-sm flex items-center gap-4">
-          <span className="text-2xl">⚠️</span>SYSTEM OVERLOADED! {6 - overloadTime} SECONDS UNTIL CRASH<span className="text-2xl">⚠️</span>
+        <div className="absolute top-20 left-1/2 -translate-x-1/2 z-40 bg-red-600/95 border-2 border-red-300 text-white px-6 py-2.5 rounded-full font-black uppercase tracking-wider text-xs sm:text-sm animate-bounce shadow-[0_0_30px_rgba(220,38,38,0.85)] backdrop-blur-sm flex items-center gap-3">
+          <span className="text-lg">⚠️</span>
+          <span>
+            {evaluation.hasBottleneckOverload
+              ? evaluation.bottleneckMessages[0]
+              : `SYSTEM OVERLOADED! (${traffic} > ${capacity} ${unit})`}
+            {' — '}
+            {6 - overloadTime}s UNTIL CRASH
+          </span>
         </div>
       )}
 
-      <div className="flex justify-between items-center p-4 border-b border-gray-800 bg-gray-900/90 shadow-md z-10 relative">
-        <div className="flex items-center gap-4">
-          <button onClick={onExit} className="text-gray-500 hover:text-white transition-colors">== LEVEL SELECT</button>
-          <div className="text-xl font-bold text-cyan-400 tracking-widest uppercase">Level: {level}</div>
+      {/* Build-time Bottleneck Warning Pill */}
+      {phase === 'BUILD' && evaluation.hasBottleneckOverload && !isPaused && (
+        <div className="absolute top-20 left-1/2 -translate-x-1/2 z-30 bg-amber-950/95 border border-amber-400 text-amber-200 px-5 py-2 rounded-full text-xs font-bold shadow-[0_0_20px_rgba(245,158,11,0.45)] flex items-center gap-2">
+          <span>🚨</span>
+          <span>{evaluation.bottleneckMessages[0]}</span>
+        </div>
+      )}
+
+      {/* Toast Feedback */}
+      {toast && (
+        <div
+          className={`absolute top-24 right-5 z-40 px-4 py-2.5 rounded-lg border text-xs font-bold shadow-xl backdrop-blur-sm max-w-sm transition-all ${
+            toast.tone === 'error'
+              ? 'bg-red-950/95 border-red-500 text-red-200'
+              : toast.tone === 'warning'
+                ? 'bg-amber-950/95 border-amber-500 text-amber-200'
+                : 'bg-cyan-950/95 border-cyan-500 text-cyan-200'
+          }`}
+        >
+          {toast.message}
+        </div>
+      )}
+
+      {/* Header Bar */}
+      <header className="flex flex-wrap justify-between items-center gap-3 px-4 py-3 border-b border-gray-800 bg-gray-900/95 shadow-md z-10 relative">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={onExit}
+            className="text-xs font-bold text-gray-400 hover:text-white transition-colors px-2 py-1 rounded border border-gray-800 hover:border-gray-600 cursor-pointer flex-shrink-0"
+          >
+            ← Lab Hub
+          </button>
+          <div className="min-w-0">
+            <div className="text-[10px] font-bold uppercase tracking-widest text-purple-400 truncate">
+              {levelConfig.topic} · {levelConfig.difficulty}
+            </div>
+            <div className="text-sm sm:text-base font-black text-cyan-400 tracking-wide truncate">
+              {levelConfig.title}
+            </div>
+          </div>
         </div>
 
-        {/* Header Action Buttons */}
-        <div className="flex items-center gap-3">
-          <button 
-            onClick={() => setIsWhatToDoOpen(true)}
-            className="px-3 py-1.5 bg-cyan-950/80 hover:bg-cyan-900 text-cyan-300 border border-cyan-500/40 rounded text-xs font-bold uppercase tracking-wider transition-all shadow-[0_0_10px_rgba(6,182,212,0.2)] cursor-pointer"
+        {/* Learning Modals Bar */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setIsTheoryOpen(true)}
+            className="px-3 py-1.5 bg-cyan-950/80 hover:bg-cyan-900 text-cyan-300 border border-cyan-500/50 rounded text-[11px] font-bold uppercase tracking-wider transition-all cursor-pointer"
           >
-            📋 What To Do
+            📖 Theory Deck
           </button>
-          <button 
-            onClick={() => setIsOutcomesOpen(true)}
-            className="px-3 py-1.5 bg-purple-950/80 hover:bg-purple-900 text-purple-300 border border-purple-500/40 rounded text-xs font-bold uppercase tracking-wider transition-all shadow-[0_0_10px_rgba(168,85,247,0.2)] cursor-pointer"
+          <button
+            type="button"
+            onClick={() => setIsMissionOpen(true)}
+            className="px-3 py-1.5 bg-amber-950/70 hover:bg-amber-900/80 text-amber-300 border border-amber-500/40 rounded text-[11px] font-bold uppercase tracking-wider transition-all cursor-pointer"
           >
-            🎯 Learning Outcomes
+            📋 Mission
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsOutcomesOpen(true)}
+            className="px-3 py-1.5 bg-purple-950/80 hover:bg-purple-900 text-purple-300 border border-purple-500/40 rounded text-[11px] font-bold uppercase tracking-wider transition-all cursor-pointer"
+          >
+            🎯 Outcomes
           </button>
         </div>
-        
-        <div className="flex gap-6 items-center">
+
+        {/* Live Telemetry & Phase Control */}
+        <div className="flex items-center gap-4">
           {phase === 'BUILD' ? (
-            <div className="flex items-center gap-4">
-              <span className="text-yellow-400 font-bold uppercase tracking-widest animate-pulse">PRE-DEPLOYMENT PHASE</span>
-              <button onClick={() => setPhase('LIVE')} className="px-6 py-2 bg-green-600 hover:bg-green-500 text-white font-bold tracking-widest uppercase rounded shadow-[0_0_15px_rgba(34,197,94,0.5)] transition-all cursor-pointer">
-                Initiate Traffic 
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={startLiveSimulation}
+              className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black tracking-widest uppercase rounded-lg shadow-[0_0_16px_rgba(16,185,129,0.45)] transition-all cursor-pointer"
+            >
+              ▶ Initiate Traffic
+            </button>
           ) : phase === 'REVIEW' ? (
-             <span className="text-blue-400 font-bold uppercase tracking-widest animate-pulse">POST-INCIDENT REVIEW</span>
+            <span className="text-xs text-blue-400 font-bold uppercase tracking-widest px-3 py-1.5 rounded border border-blue-500/40 bg-blue-950/50">
+              Post-Incident Review
+            </span>
           ) : (
-            <div className="flex flex-col items-center bg-gray-950 px-4 py-1 rounded border border-gray-700">
-              <span className="text-[10px] text-gray-500 tracking-widest">{(isGuideOpen || isWhatToDoOpen || isOutcomesOpen) ? 'SIMULATION PAUSED' : 'TIME REMAINING'}</span>
-              <span className={`text-xl font-bold ${timeLeft <= 10 ? 'text-red-500 animate-pulse' : 'text-cyan-300'}`}>{formatTime(timeLeft)}</span>
+            <div className="flex flex-col items-center bg-gray-950 px-3 py-1 rounded border border-gray-700 min-w-[76px]">
+              <span className="text-[9px] text-gray-500 tracking-widest uppercase">
+                {isPaused ? 'PAUSED' : 'TIMER'}
+              </span>
+              <span className={`text-base font-black ${timeLeft <= 10 ? 'text-red-400 animate-pulse' : 'text-cyan-300'}`}>
+                {formatTime(timeLeft)}
+              </span>
             </div>
           )}
 
-          <div className="flex flex-col items-end"><span className="text-[10px] text-gray-500 tracking-widest">BUDGET</span><span className="text-xl text-green-400 font-bold">${budget}</span></div>
-          <div className="flex flex-col items-end w-24"><span className="text-[10px] text-gray-500 tracking-widest">TRAFFIC</span><span className={`text-xl font-bold ${overloadTime > 0 ? 'text-red-500 animate-pulse' : 'text-purple-400'}`}>{traffic} <span className="text-xs">req/s</span></span></div>
-          <div className="flex flex-col items-end w-24"><span className="text-[10px] text-gray-500 tracking-widest">CAPACITY</span><span className="text-xl text-blue-400 font-bold">{capacity}</span></div>
-          <button onClick={() => setIsGuideOpen(true)} className="w-9 h-9 rounded-full border border-cyan-400/70 bg-cyan-950/60 text-cyan-300 text-lg font-black flex items-center justify-center hover:border-purple-400 hover:text-purple-200 transition-all animate-pulse cursor-pointer">?</button>
+          <div className="hidden sm:flex items-center gap-4">
+            <div className="flex flex-col items-end">
+              <span className="text-[9px] text-gray-500 tracking-widest">BUDGET</span>
+              <span className="text-base text-emerald-400 font-black">${budget}</span>
+            </div>
+            <div className="flex flex-col items-end min-w-[78px]">
+              <span className="text-[9px] text-gray-500 tracking-widest">
+                LOAD ({levelConfig.peakTraffic} PK)
+              </span>
+              <span className={`text-base font-black ${overloadTime > 0 ? 'text-red-400 animate-pulse' : 'text-purple-400'}`}>
+                {traffic} <span className="text-[10px]">{unit}</span>
+              </span>
+            </div>
+            <div className="flex flex-col items-end min-w-[68px]">
+              <span className="text-[9px] text-gray-500 tracking-widest">CAPACITY</span>
+              <span
+                className={`text-base font-black ${
+                  capacity >= levelConfig.peakTraffic
+                    ? 'text-cyan-300'
+                    : capacity > 0
+                      ? 'text-amber-300'
+                      : 'text-gray-500'
+                }`}
+              >
+                {capacity}
+              </span>
+            </div>
+            <div className="flex flex-col items-end min-w-[54px]">
+              <span className="text-[9px] text-gray-500 tracking-widest">LATENCY</span>
+              <span
+                className={`text-base font-black ${
+                  latency >= 500 ? 'text-red-400' : latency >= 150 ? 'text-amber-300' : 'text-gray-300'
+                }`}
+              >
+                {phase === 'BUILD' ? '--' : `${latency}ms`}
+              </span>
+            </div>
+          </div>
         </div>
-      </div>
+      </header>
 
+      {/* Main Canvas Area */}
       <div className="flex-1 relative bg-black">
-         <GameContext.Provider value={{ requestDelete }}>
-           <ReactFlow nodes={nodes} edges={edges} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange} onConnect={onConnect} nodeTypes={nodeTypes} deleteKeyCode={null} fitView>
-              <Background color="#1f2937" gap={30} size={1} />
-              <Controls className="bg-gray-800 fill-white" />
-           </ReactFlow>
-         </GameContext.Provider>
+        <ReactFlow
+          nodes={nodesWithMetrics}
+          edges={edges}
+          onNodesChange={onNodesChange}
+          onEdgesChange={onEdgesChange}
+          onConnect={onConnect}
+          onEdgeDoubleClick={onEdgeDoubleClick}
+          nodeTypes={nodeTypes}
+          deleteKeyCode={null}
+          fitView
+          fitViewOptions={{ padding: 0.25 }}
+        >
+          <Background color="#1f2937" gap={28} size={1} />
+          <Controls className="bg-gray-900 border border-gray-700 fill-white" />
+        </ReactFlow>
 
-         {phase === 'FAILED' && (
-           <div className="absolute inset-0 z-20 bg-red-950/90 backdrop-blur-sm flex flex-col items-center justify-center">
-              <h1 className="text-6xl font-black text-red-500 mb-4 drop-shadow-[0_0_20px_rgba(239,68,68,0.8)]">SLA FAILED</h1>
-              <p className="text-red-200 text-xl tracking-wider mb-8">System Overload: Traffic Exceeded Server Capacity</p>
-              {showHint && (
-                <div className="mb-8 p-4 bg-gray-900 border border-yellow-500 text-yellow-300 rounded max-w-md text-center shadow-[0_0_15px_rgba(234,179,8,0.3)]">
-                  <strong>HINT:</strong> {
-                    level === 'TUTORIAL' 
-                      ? "You need at least 2 VMs connected to 1 Load Balancer to survive the final spike!" 
-                      : level === '2'
-                      ? "Databases max out at 250 RPS! Buy at least 2 Databases and split your VMs between them to avoid crashing."
-                      : "Don't just spam VMs! You will need to deploy at least 2 Load Balancers to survive this spike."
-                  }
+        {/* Empty Canvas Guidance */}
+        {nodes.length === 0 && !isPaused && phase === 'BUILD' && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10">
+            <div className="bg-gray-900/90 border border-dashed border-cyan-500/40 rounded-2xl px-8 py-6 text-center max-w-md shadow-2xl backdrop-blur-sm">
+              <div className="text-3xl mb-2">🛠️</div>
+              <h3 className="text-sm font-black uppercase tracking-widest text-cyan-300 mb-2">
+                Canvas Ready — Start Deploying
+              </h3>
+              <p className="text-xs text-gray-400 leading-relaxed mb-3">
+                Use the dock below to deploy nodes, then drag from a <strong className="text-white">bottom dot</strong> to the <strong className="text-white">top dot</strong> of the next tier:
+              </p>
+              <div className="flex items-center justify-center gap-1.5 flex-wrap text-[11px] font-bold">
+                {sortedNodeTypes.map((nt, idx) => (
+                  <React.Fragment key={nt.typeId}>
+                    <span className="px-2 py-1 rounded bg-gray-950 border border-gray-700 text-gray-200">
+                      {nt.icon} T{nt.tier} {nt.label}
+                    </span>
+                    {idx < sortedNodeTypes.length - 1 && (
+                      <span className="text-cyan-400">→</span>
+                    )}
+                  </React.Fragment>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Subtle Tier Flow Legend */}
+        {nodes.length > 0 && (
+          <div className="pointer-events-none absolute bottom-3 left-14 z-10 hidden md:flex items-center gap-2 bg-gray-950/85 border border-gray-800 rounded-lg px-3 py-1.5 text-[10px] text-gray-400 backdrop-blur-sm">
+            <span className="text-cyan-400 font-bold">Flow:</span>
+            {sortedNodeTypes.map((nt, idx) => (
+              <React.Fragment key={nt.typeId}>
+                <span className="text-gray-200">
+                  T{nt.tier} {nt.icon} {nt.label}
+                </span>
+                {idx < sortedNodeTypes.length - 1 && <span className="text-gray-600">→</span>}
+              </React.Fragment>
+            ))}
+            <span className="text-gray-600 mx-1">|</span>
+            <span>Click node to refund · Double-click cable to unplug</span>
+          </div>
+        )}
+
+        {/* SLA FAILED Overlay */}
+        {phase === 'FAILED' && (
+          <div className="absolute inset-0 z-20 bg-red-950/90 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center">
+            <h1 className="text-5xl sm:text-6xl font-black text-red-400 mb-3 drop-shadow-[0_0_24px_rgba(239,68,68,0.8)]">
+              SLA FAILED
+            </h1>
+            <p className="text-red-100 text-base sm:text-lg max-w-xl mb-6">
+              {failureReason || `System overloaded: demand exceeded capacity (${capacity} ${unit}).`}
+            </p>
+            {showHint && (
+              <div className="mb-6 p-4 bg-gray-900/95 border border-amber-500 text-amber-200 rounded-xl max-w-lg text-sm shadow-[0_0_20px_rgba(245,158,11,0.3)]">
+                <strong className="text-amber-400">HINT: </strong>
+                {levelConfig.hint || theory.bottleneckRule.prevention}
+              </div>
+            )}
+            <div className="flex flex-wrap justify-center gap-4">
+              <button
+                type="button"
+                onClick={() => resetLevel(false)}
+                className="px-7 py-3 bg-red-600 hover:bg-red-500 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+              >
+                Retry Lab
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowHint(true)}
+                className="px-7 py-3 bg-amber-600 hover:bg-amber-500 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+              >
+                Show Hint
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsTheoryOpen(true)}
+                className="px-7 py-3 bg-cyan-700 hover:bg-cyan-600 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+              >
+                Review Theory
+              </button>
+              <button
+                type="button"
+                onClick={onExit}
+                className="px-7 py-3 bg-gray-800 hover:bg-gray-700 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+              >
+                Lab Hub
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* MISSION ACCOMPLISHED Overlay */}
+        {phase === 'WON' && (
+          <div className="absolute inset-0 z-20 bg-emerald-950/90 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center">
+            <h1 className="text-5xl sm:text-6xl font-black text-emerald-400 mb-3 drop-shadow-[0_0_24px_rgba(16,185,129,0.75)]">
+              LAB MASTERED
+            </h1>
+            <p className="text-emerald-100 text-base sm:text-lg mb-6 max-w-xl">
+              Your {levelConfig.topic} architecture survived the {levelConfig.durationSeconds}-second surge with zero SLA crashes!
+            </p>
+            <div className="grid grid-cols-3 gap-4 mb-8 w-full max-w-md">
+              <div className="bg-gray-950/80 border border-emerald-500/40 rounded-xl p-3">
+                <div className="text-[10px] text-gray-400 uppercase">Budget Left</div>
+                <div className="text-xl font-black text-emerald-400">${budget}</div>
+              </div>
+              <div className="bg-gray-950/80 border border-cyan-500/40 rounded-xl p-3">
+                <div className="text-[10px] text-gray-400 uppercase">Peak Handled</div>
+                <div className="text-xl font-black text-cyan-300">
+                  {peakSeen || levelConfig.peakTraffic} {unit}
                 </div>
+              </div>
+              <div className="bg-gray-950/80 border border-purple-500/40 rounded-xl p-3">
+                <div className="text-[10px] text-gray-400 uppercase">Active Cap</div>
+                <div className="text-xl font-black text-purple-300">
+                  {capacity} {unit}
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap justify-center gap-4">
+              {hasNextLevel && (
+                <button
+                  type="button"
+                  onClick={onNextLevel}
+                  className="px-7 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+                >
+                  Next Lab →
+                </button>
               )}
-              <div className="flex gap-6">
-                <button onClick={resetLevel} className="px-8 py-3 bg-red-600 hover:bg-red-500 text-white font-bold uppercase tracking-widest rounded transition-all cursor-pointer">Retry</button>
-                <button onClick={() => setShowHint(true)} className="px-8 py-3 bg-yellow-600 hover:bg-yellow-500 text-white font-bold uppercase tracking-widest rounded transition-all cursor-pointer">Hints</button>
-                <button onClick={onExit} className="px-8 py-3 bg-gray-700 hover:bg-gray-600 text-white font-bold uppercase tracking-widest rounded transition-all cursor-pointer">Level Selection</button>
-              </div>
-           </div>
-         )}
-
-         {phase === 'WON' && (
-           <div className="absolute inset-0 z-20 bg-green-950/90 backdrop-blur-sm flex flex-col items-center justify-center">
-              <h1 className="text-6xl font-black text-green-500 mb-4 drop-shadow-[0_0_20px_rgba(34,197,94,0.8)]">MISSION ACCOMPLISHED</h1>
-              <p className="text-green-200 text-xl tracking-wider mb-8">Infrastructure successfully handled the traffic spike.</p>
-              <div className="flex gap-6">
-                {level === 'TUTORIAL' && (
-                  <button onClick={onNextLevel} className="px-8 py-3 bg-green-600 hover:bg-green-500 text-white font-bold uppercase tracking-widest rounded transition-all cursor-pointer">Go To Next Level</button>
-                )}
-                <button onClick={() => setPhase('REVIEW')} className="px-8 py-3 bg-cyan-600 hover:bg-cyan-500 text-white font-bold uppercase tracking-widest rounded transition-all cursor-pointer">Review Your Work</button>
-                <button onClick={onExit} className="px-8 py-3 bg-gray-700 hover:bg-gray-600 text-white font-bold uppercase tracking-widest rounded transition-all cursor-pointer">Level Selection</button>
-              </div>
-           </div>
-         )}
+              <button
+                type="button"
+                onClick={() => setPhase('REVIEW')}
+                className="px-7 py-3 bg-cyan-600 hover:bg-cyan-500 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+              >
+                Inspect Topology
+              </button>
+              <button
+                type="button"
+                onClick={onExit}
+                className="px-7 py-3 bg-gray-800 hover:bg-gray-700 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+              >
+                Lab Hub
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      <div className="h-24 border-t border-gray-800 bg-gray-900 flex items-center justify-center gap-6 p-4 z-10 relative">
+      {/* Bottom Dynamic Deployment Dock */}
+      <footer className="min-h-24 border-t border-gray-800 bg-gray-900 flex flex-wrap items-center justify-center gap-3 p-3 z-10 relative">
         {phase === 'REVIEW' ? (
-          <button onClick={() => setPhase('WON')} className="px-12 py-3 bg-blue-600 hover:bg-blue-500 text-white font-bold uppercase tracking-widest rounded transition-all shadow-[0_0_15px_rgba(59,130,246,0.5)] cursor-pointer">
-            End Review
+          <button
+            type="button"
+            onClick={() => setPhase('WON')}
+            className="px-10 py-3 bg-blue-600 hover:bg-blue-500 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+          >
+            Back to Summary
           </button>
         ) : (
           <>
-            <button onClick={() => buyNode('VM', 50)} disabled={budget < 50 || phase === 'FAILED' || phase === 'WON'} className={`px-8 py-3 rounded-md text-sm font-bold uppercase tracking-widest transition-all ${budget >= 50 && (phase === 'BUILD' || phase === 'LIVE') ? 'bg-gray-800 hover:bg-gray-700 border border-cyan-500/50 text-cyan-400 hover:shadow-[0_0_15px_rgba(6,182,212,0.4)] cursor-pointer' : 'bg-gray-900 border border-gray-800 text-gray-600 cursor-not-allowed'}`}>
-              + Deploy VM ($50)
-            </button>
-            <button onClick={() => buyNode('LB', 100)} disabled={budget < 100 || phase === 'FAILED' || phase === 'WON'} className={`px-8 py-3 rounded-md text-sm font-bold uppercase tracking-widest transition-all ${budget >= 100 && (phase === 'BUILD' || phase === 'LIVE') ? 'bg-gray-800 hover:bg-gray-700 border border-purple-500/50 text-purple-400 hover:shadow-[0_0_15px_rgba(168,85,247,0.4)] cursor-pointer' : 'bg-gray-900 border border-gray-800 text-gray-600 cursor-not-allowed'}`}>
-              + Deploy Load Balancer ($100)
-            </button>
-            {level === '2' && (
-              <button onClick={() => buyNode('DB', 400)} disabled={budget < 400 || phase === 'FAILED' || phase === 'WON'} className={`px-8 py-3 rounded-md text-sm font-bold uppercase tracking-widest transition-all ${budget >= 400 && (phase === 'BUILD' || phase === 'LIVE') ? 'bg-gray-800 hover:bg-gray-700 border border-orange-500/50 text-orange-400 hover:shadow-[0_0_15px_rgba(249,115,22,0.4)] cursor-pointer' : 'bg-gray-900 border border-gray-800 text-gray-600 cursor-not-allowed'}`}>
-                + Deploy Database ($400)
+            {sortedNodeTypes.map((nt) => {
+              const affordable = budget >= nt.cost && (phase === 'BUILD' || phase === 'LIVE');
+              return (
+                <button
+                  key={nt.typeId}
+                  type="button"
+                  onClick={() => buyNode(nt)}
+                  disabled={!affordable}
+                  className={`flex items-center gap-3 px-4 py-2.5 rounded-xl border text-left transition-all ${
+                    affordable
+                      ? 'bg-gray-800 hover:bg-gray-750 border-gray-600 hover:border-cyan-400 text-white hover:shadow-[0_0_15px_rgba(6,182,212,0.28)] cursor-pointer'
+                      : 'bg-gray-950 border-gray-800 text-gray-600 cursor-not-allowed opacity-60'
+                  }`}
+                >
+                  <span className="text-2xl leading-none">{nt.icon}</span>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-black uppercase tracking-wider">
+                        + {nt.label}
+                      </span>
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-gray-900 border border-gray-700 text-cyan-300">
+                        T{nt.tier}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-gray-400 flex items-center gap-2 mt-0.5">
+                      <span className={affordable ? 'text-emerald-400 font-bold' : ''}>
+                        ${nt.cost}
+                      </span>
+                      <span>· {nt.capacity} {nt.unit || unit}</span>
+                      {nt.maxLoadLimit && (
+                        <span className="text-amber-300 font-bold">· Max {nt.maxLoadLimit}</span>
+                      )}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+
+            {phase === 'BUILD' && nodes.length > 0 && (
+              <button
+                type="button"
+                onClick={() => resetLevel(false)}
+                className="px-4 py-2.5 rounded-xl border border-gray-700 bg-gray-950 hover:bg-gray-800 text-gray-400 hover:text-white text-xs font-bold uppercase tracking-wider transition-all cursor-pointer"
+              >
+                ↺ Reset
               </button>
             )}
           </>
         )}
-      </div>
+      </footer>
 
-      {/* --- WHAT TO DO MODAL --- */}
-      {isWhatToDoOpen && (
+      {/* --- 4-TAB THEORY DECK MODAL --- */}
+      {isTheoryOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-950/95 backdrop-blur-md">
-          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl border border-cyan-500/50 bg-gray-900 shadow-[0_0_50px_rgba(6,182,212,0.3)] overflow-hidden">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-cyan-500/20 bg-gray-950 flex-shrink-0">
-              <h2 className="text-xl font-black text-cyan-300">📋 MISSION BRIEFING: WHAT TO DO</h2>
-              <div className="flex items-center gap-3">
-                <span className="text-[10px] uppercase text-cyan-400 border border-cyan-500/30 px-3 py-1 rounded-full">Story Mode</span>
-                <button 
-                  onClick={() => setIsWhatToDoOpen(false)}
-                  className="w-8 h-8 bg-red-600 hover:bg-red-500 text-white rounded-full flex items-center justify-center font-bold text-base transition-all shadow-md cursor-pointer"
+          <div className="w-full max-w-5xl max-h-[88vh] h-[680px] flex flex-col rounded-2xl border border-cyan-500/50 bg-gray-900 shadow-[0_0_55px_rgba(6,182,212,0.28)] overflow-hidden">
+            {/* Modal Header */}
+            <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-cyan-500/20 bg-gray-950 flex-shrink-0">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 mb-1">
+                  <span className="text-[10px] font-black uppercase tracking-widest px-2.5 py-0.5 rounded-full bg-purple-950 border border-purple-500/40 text-purple-300">
+                    {levelConfig.topic}
+                  </span>
+                  <span className="text-[10px] font-bold uppercase tracking-widest px-2.5 py-0.5 rounded-full bg-gray-900 border border-gray-700 text-gray-300">
+                    {levelConfig.difficulty}
+                  </span>
+                </div>
+                <h2 className="text-xl sm:text-2xl font-black text-cyan-300 truncate">
+                  {levelConfig.title} — Theory Deck
+                </h2>
+              </div>
+
+              <div className="flex items-center gap-4 flex-shrink-0">
+                <div className="hidden sm:flex flex-col items-end">
+                  <span className="text-[10px] text-gray-400 uppercase tracking-widest">
+                    Mastery Progress
+                  </span>
+                  <div className="flex items-center gap-2 mt-1">
+                    <div className="w-24 h-2 rounded-full bg-gray-800 overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-cyan-400 to-purple-400 transition-all duration-300"
+                        style={{ width: `${(visitedCount / THEORY_TABS.length) * 100}%` }}
+                      />
+                    </div>
+                    <span className="text-xs font-black text-cyan-300">
+                      {visitedCount}/{THEORY_TABS.length}
+                    </span>
+                  </div>
+                </div>
+                {phase === 'LIVE' && (
+                  <span className="text-[10px] uppercase text-amber-300 border border-amber-500/40 bg-amber-950/60 px-3 py-1 rounded-full">
+                    Paused
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Body: 4-Tab Sidebar + Content */}
+            <div className="flex flex-col md:flex-row flex-1 min-h-0">
+              <nav className="md:w-64 border-b md:border-b-0 md:border-r border-gray-800 bg-gray-950/70 p-3 flex md:flex-col gap-2 overflow-x-auto flex-shrink-0">
+                {THEORY_TABS.map((tab, idx) => {
+                  const isActive = activeTheoryTab === tab.id;
+                  const isVisited = visitedTabs.has(tab.id);
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => selectTheoryTab(tab.id)}
+                      className={`flex items-center justify-between gap-2 text-left px-3.5 py-3 rounded-xl border transition-all cursor-pointer min-w-[160px] md:min-w-0 ${
+                        isActive
+                          ? 'bg-cyan-950/80 border-cyan-400 text-cyan-100 shadow-[0_0_16px_rgba(6,182,212,0.2)]'
+                          : 'bg-gray-900/50 border-gray-800 text-gray-400 hover:border-gray-600 hover:text-gray-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="text-lg">{tab.icon}</span>
+                        <div className="min-w-0">
+                          <div className="text-xs font-black uppercase tracking-wider truncate">
+                            {idx + 1}. {tab.label}
+                          </div>
+                          <div className="text-[10px] text-gray-400 truncate">
+                            {tab.subtitle}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-black flex-shrink-0 border ${
+                          isVisited
+                            ? 'bg-emerald-950 border-emerald-500 text-emerald-300'
+                            : 'bg-gray-950 border-gray-700 text-gray-600'
+                        }`}
+                      >
+                        {isVisited ? '✓' : idx + 1}
+                      </span>
+                    </button>
+                  );
+                })}
+
+                {/* Quick Mission Snapshot in Sidebar */}
+                <div className="hidden md:block mt-auto p-3.5 rounded-xl bg-gray-900/70 border border-gray-800 text-[11px] space-y-2">
+                  <div className="text-[10px] font-black uppercase tracking-widest text-gray-400">
+                    Lab Parameters
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Budget</span>
+                    <span className="text-emerald-400 font-bold">${levelConfig.budget}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Duration</span>
+                    <span className="text-cyan-300 font-bold">{levelConfig.durationSeconds}s</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Traffic Ramp</span>
+                    <span className="text-purple-300 font-bold">
+                      {levelConfig.baseTraffic}→{levelConfig.peakTraffic} {unit}
+                    </span>
+                  </div>
+                </div>
+              </nav>
+
+              {/* Tab Content Panel */}
+              <div className="flex-1 overflow-y-auto p-6 sm:p-8">
+                {activeTheoryTab === 'analogy' && (
+                  <div className="space-y-5 max-w-3xl">
+                    <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-cyan-400 bg-cyan-950/60 border border-cyan-500/30 px-3 py-1 rounded-full">
+                      💡 Tab 1 · Real-World Intuition
+                    </div>
+                    <h3 className="text-2xl sm:text-3xl font-black text-white">
+                      {theory.analogy.title}
+                    </h3>
+                    <p className="text-cyan-100 text-base leading-relaxed bg-cyan-950/25 border border-cyan-500/30 p-4 rounded-xl">
+                      {theory.analogy.summary}
+                    </p>
+                    <div className="space-y-3">
+                      {theory.analogy.details.map((paragraph, idx) => (
+                        <div
+                          key={idx}
+                          className="flex gap-3 p-4 rounded-xl bg-gray-950/70 border border-gray-800 text-sm text-gray-300 leading-relaxed"
+                        >
+                          <span className="text-cyan-400 font-black flex-shrink-0">0{idx + 1}</span>
+                          <p>{paragraph}</p>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="p-4 rounded-xl border-l-4 border-cyan-400 bg-gray-950 text-sm text-cyan-200">
+                      <strong className="uppercase tracking-wider text-xs block text-cyan-400 mb-1">
+                        Key Takeaway
+                      </strong>
+                      {theory.analogy.keyTakeaway}
+                    </div>
+                  </div>
+                )}
+
+                {activeTheoryTab === 'coreConcept' && (
+                  <div className="space-y-5 max-w-3xl">
+                    <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-purple-400 bg-purple-950/60 border border-purple-500/30 px-3 py-1 rounded-full">
+                      🧠 Tab 2 · Core Concept
+                    </div>
+                    <h3 className="text-2xl sm:text-3xl font-black text-white">
+                      {theory.coreConcept.title}
+                    </h3>
+                    <p className="text-purple-100 text-base leading-relaxed bg-purple-950/25 border border-purple-500/30 p-4 rounded-xl">
+                      {theory.coreConcept.summary}
+                    </p>
+
+                    {/* Visual Tier Routing Strip */}
+                    <div className="p-4 rounded-xl bg-gray-950 border border-gray-800">
+                      <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-3">
+                        Required Cable Routing Order (Enforced on Canvas)
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {sortedNodeTypes.map((nt, idx) => (
+                          <React.Fragment key={nt.typeId}>
+                            <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-900 border border-gray-700">
+                              <span className="text-xl">{nt.icon}</span>
+                              <div>
+                                <div className="text-[9px] text-cyan-400 font-bold uppercase">
+                                  Tier {nt.tier}
+                                </div>
+                                <div className="text-xs font-bold text-white">{nt.label}</div>
+                              </div>
+                            </div>
+                            {idx < sortedNodeTypes.length - 1 && (
+                              <span className="text-purple-400 font-black text-lg">→</span>
+                            )}
+                          </React.Fragment>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-3">
+                      {theory.coreConcept.details.map((paragraph, idx) => (
+                        <div
+                          key={idx}
+                          className="p-4 rounded-xl bg-gray-950/70 border border-gray-800 text-sm text-gray-300 leading-relaxed"
+                        >
+                          {paragraph}
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="p-4 rounded-xl border-l-4 border-purple-400 bg-gray-950 text-sm text-purple-200">
+                      <strong className="uppercase tracking-wider text-xs block text-purple-400 mb-1">
+                        Architecture Rule
+                      </strong>
+                      {theory.coreConcept.keyTakeaway}
+                    </div>
+                  </div>
+                )}
+
+                {activeTheoryTab === 'componentsGuide' && (
+                  <div className="space-y-5 max-w-3xl">
+                    <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-emerald-400 bg-emerald-950/60 border border-emerald-500/30 px-3 py-1 rounded-full">
+                      🧩 Tab 3 · Components Guide
+                    </div>
+                    <h3 className="text-2xl sm:text-3xl font-black text-white">
+                      {theory.componentsGuide.title}
+                    </h3>
+                    <p className="text-gray-300 text-sm leading-relaxed">
+                      {theory.componentsGuide.summary}
+                    </p>
+
+                    <div className="grid sm:grid-cols-2 gap-4">
+                      {theory.componentsGuide.items.map((item) => {
+                        const cfg = nodeTypeMap.get(item.typeId);
+                        if (!cfg) return null;
+                        const capPerDollar = cfg.cost > 0 ? (cfg.capacity / cfg.cost).toFixed(1) : '—';
+                        return (
+                          <div
+                            key={item.typeId}
+                            className="p-4 rounded-xl bg-gray-950/85 border border-gray-700 flex flex-col gap-3"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-center gap-2.5">
+                                <span className="text-3xl">{cfg.icon}</span>
+                                <div>
+                                  <div className="text-[10px] uppercase tracking-widest text-cyan-400 font-bold">
+                                    Tier {cfg.tier}
+                                  </div>
+                                  <h4 className="text-base font-black text-white">{cfg.label}</h4>
+                                </div>
+                              </div>
+                              <span className="text-sm font-black text-emerald-400 bg-emerald-950/70 border border-emerald-500/40 px-2 py-0.5 rounded">
+                                ${cfg.cost}
+                              </span>
+                            </div>
+
+                            <div className="text-xs font-bold text-purple-300">{item.role}</div>
+
+                            <div className="flex flex-wrap gap-1.5 text-[10px]">
+                              <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-gray-200">
+                                Cap: {cfg.capacity} {cfg.unit || unit}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-cyan-300">
+                                {capPerDollar} {cfg.unit || unit}/$
+                              </span>
+                              {cfg.maxLoadLimit && (
+                                <span className="px-2 py-0.5 rounded bg-amber-950/80 border border-amber-500/50 text-amber-300 font-bold">
+                                  Limit: {cfg.maxLoadLimit} {cfg.unit || unit}
+                                </span>
+                              )}
+                              {cfg.maxOutputs > 0 && (
+                                <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-purple-300">
+                                  {cfg.maxOutputs} out port{cfg.maxOutputs > 1 ? 's' : ''}
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="text-xs text-gray-400 leading-relaxed">{item.tradeoff}</p>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <div className="p-4 rounded-xl border-l-4 border-emerald-400 bg-gray-950 text-sm text-emerald-200">
+                      <strong className="uppercase tracking-wider text-xs block text-emerald-400 mb-1">
+                        Optimal Sizing Tip
+                      </strong>
+                      {theory.componentsGuide.keyTakeaway}
+                    </div>
+                  </div>
+                )}
+
+                {activeTheoryTab === 'bottleneckRule' && (
+                  <div className="space-y-5 max-w-3xl">
+                    <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-red-400 bg-red-950/60 border border-red-500/30 px-3 py-1 rounded-full">
+                      🚨 Tab 4 · Bottleneck Rule
+                    </div>
+                    <h3 className="text-2xl sm:text-3xl font-black text-white">
+                      {theory.bottleneckRule.title}
+                    </h3>
+
+                    <div className="p-4 rounded-xl bg-red-950/40 border-2 border-red-500/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <span className="text-xs font-bold uppercase tracking-widest text-red-300">
+                        Exact Failure Threshold
+                      </span>
+                      <span className="text-sm font-black text-white bg-red-900/70 px-3 py-1 rounded-lg border border-red-400/50">
+                        {theory.bottleneckRule.threshold}
+                      </span>
+                    </div>
+
+                    <p className="text-gray-300 text-sm leading-relaxed">
+                      {theory.bottleneckRule.summary}
+                    </p>
+
+                    <div className="space-y-2.5">
+                      <div className="text-xs font-black uppercase tracking-widest text-gray-400">
+                        Why It Happens
+                      </div>
+                      {theory.bottleneckRule.whyItHappens.map((point, idx) => (
+                        <div
+                          key={idx}
+                          className="flex gap-3 p-3.5 rounded-xl bg-gray-950/70 border border-gray-800 text-sm text-gray-300 leading-relaxed"
+                        >
+                          <span className="text-red-400 font-black flex-shrink-0">!</span>
+                          <p>{point}</p>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Load Bar Color Key */}
+                    <div className="grid grid-cols-3 gap-3 text-center text-[11px]">
+                      <div className="p-3 rounded-xl bg-gray-950 border border-emerald-500/40">
+                        <div className="h-2 rounded-full bg-emerald-400 mb-2" />
+                        <div className="font-bold text-emerald-300">0 – 74%</div>
+                        <div className="text-gray-500">Healthy</div>
+                      </div>
+                      <div className="p-3 rounded-xl bg-gray-950 border border-amber-500/40">
+                        <div className="h-2 rounded-full bg-amber-400 mb-2" />
+                        <div className="font-bold text-amber-300">75 – 100%</div>
+                        <div className="text-gray-500">High Load</div>
+                      </div>
+                      <div className="p-3 rounded-xl bg-gray-950 border border-red-500/60">
+                        <div className="h-2 rounded-full bg-red-500 animate-pulse mb-2" />
+                        <div className="font-bold text-red-400">&gt; 100%</div>
+                        <div className="text-gray-500">SLA Crash (5s)</div>
+                      </div>
+                    </div>
+
+                    <div className="p-4 rounded-xl border-l-4 border-amber-400 bg-gray-950 text-sm text-amber-200">
+                      <strong className="uppercase tracking-wider text-xs block text-amber-400 mb-1">
+                        How To Prevent It
+                      </strong>
+                      {theory.bottleneckRule.prevention}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t border-gray-800 bg-gray-950 flex-shrink-0">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={activeTabIndex <= 0}
+                  onClick={() => selectTheoryTab(THEORY_TABS[activeTabIndex - 1].id)}
+                  className={`px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border transition-all ${
+                    activeTabIndex > 0
+                      ? 'bg-gray-900 border-gray-700 text-gray-200 hover:border-cyan-500 cursor-pointer'
+                      : 'bg-gray-950 border-gray-800 text-gray-600 cursor-not-allowed'
+                  }`}
                 >
-                  ✕
+                  ← Prev Tab
+                </button>
+                <button
+                  type="button"
+                  disabled={activeTabIndex >= THEORY_TABS.length - 1}
+                  onClick={() => selectTheoryTab(THEORY_TABS[activeTabIndex + 1].id)}
+                  className={`px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border transition-all ${
+                    activeTabIndex < THEORY_TABS.length - 1
+                      ? 'bg-gray-900 border-cyan-500/60 text-cyan-300 hover:bg-cyan-950 cursor-pointer'
+                      : 'bg-gray-950 border-gray-800 text-gray-600 cursor-not-allowed'
+                  }`}
+                >
+                  Next Tab →
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setIsTheoryOpen(false)}
+                className="px-7 py-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-black font-black text-xs uppercase tracking-widest shadow-[0_0_20px_rgba(6,182,212,0.45)] transition-all cursor-pointer"
+              >
+                {phase === 'LIVE' ? 'Resume Simulation →' : 'Start Building on Canvas →'}
+              </button>
             </div>
-            <div className="p-8 space-y-6 overflow-y-auto flex-1">
-              <h3 className="text-2xl font-bold text-yellow-400">{storyData.title}</h3>
-              <p className="text-gray-300 text-base leading-relaxed bg-gray-950/50 p-5 rounded-lg border border-gray-800">
-                {storyData.story}
+          </div>
+        </div>
+      )}
+
+      {/* --- MISSION BRIEFING MODAL --- */}
+      {isMissionOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-950/95 backdrop-blur-md">
+          <div className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl border border-amber-500/50 bg-gray-900 shadow-[0_0_50px_rgba(245,158,11,0.25)] overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-amber-500/20 bg-gray-950">
+              <h2 className="text-lg font-black text-amber-300 uppercase tracking-wider">
+                📋 Mission Briefing
+              </h2>
+              <button
+                type="button"
+                onClick={() => setIsMissionOpen(false)}
+                className="w-8 h-8 bg-gray-800 hover:bg-red-600 text-white rounded-full flex items-center justify-center font-bold transition-all cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="p-7 space-y-5 overflow-y-auto flex-1">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-widest text-purple-400 mb-1">
+                  {levelConfig.topic}
+                </div>
+                <h3 className="text-2xl font-black text-white">{levelConfig.title}</h3>
+              </div>
+              <p className="text-gray-300 text-sm leading-relaxed bg-gray-950/70 p-4 rounded-xl border border-gray-800">
+                {levelConfig.storyBriefing}
               </p>
-              <div className="bg-cyan-950/20 border-l-4 border-cyan-400 p-4 rounded text-sm text-cyan-200">
-                💡 <strong>Objective:</strong> {storyData.objective}
+              <div className="bg-cyan-950/30 border-l-4 border-cyan-400 p-4 rounded-lg text-sm text-cyan-100">
+                <strong className="text-cyan-300">Objective: </strong>
+                {levelConfig.objective}
               </div>
             </div>
-            <div className="px-6 py-4 border-t border-gray-800 bg-gray-950 flex justify-end flex-shrink-0">
-              <button onClick={() => setIsWhatToDoOpen(false)} className="px-8 py-2.5 rounded-md bg-cyan-500 hover:bg-cyan-400 text-black font-black uppercase tracking-widest transition-all cursor-pointer">Got It, Let's Build</button>
+            <div className="px-6 py-4 border-t border-gray-800 bg-gray-950 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setIsMissionOpen(false)}
+                className="px-7 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black font-black text-xs uppercase tracking-widest cursor-pointer"
+              >
+                Back to Canvas
+              </button>
             </div>
           </div>
         </div>
@@ -455,93 +1301,43 @@ const GameCanvas = ({ level, onExit, onNextLevel }) => {
       {/* --- LEARNING OUTCOMES MODAL --- */}
       {isOutcomesOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-950/95 backdrop-blur-md">
-          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl border border-purple-500/50 bg-gray-900 shadow-[0_0_50px_rgba(168,85,247,0.3)] overflow-hidden">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-purple-500/20 bg-gray-950 flex-shrink-0">
-              <h2 className="text-xl font-black text-purple-300">🎯 LEVEL LEARNING OUTCOMES</h2>
-              <div className="flex items-center gap-3">
-                <span className="text-[10px] uppercase text-purple-400 border border-purple-500/30 px-3 py-1 rounded-full">Core Takeaways</span>
-                <button 
-                  onClick={() => setIsOutcomesOpen(false)}
-                  className="w-8 h-8 bg-red-600 hover:bg-red-500 text-white rounded-full flex items-center justify-center font-bold text-base transition-all shadow-md cursor-pointer"
-                >
-                  ✕
-                </button>
-              </div>
+          <div className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl border border-purple-500/50 bg-gray-900 shadow-[0_0_50px_rgba(168,85,247,0.28)] overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-purple-500/20 bg-gray-950">
+              <h2 className="text-lg font-black text-purple-300 uppercase tracking-wider">
+                🎯 Learning Outcomes
+              </h2>
+              <button
+                type="button"
+                onClick={() => setIsOutcomesOpen(false)}
+                className="w-8 h-8 bg-gray-800 hover:bg-red-600 text-white rounded-full flex items-center justify-center font-bold transition-all cursor-pointer"
+              >
+                ✕
+              </button>
             </div>
-            <div className="p-8 space-y-5 overflow-y-auto flex-1">
-              <h3 className="text-xl font-bold text-white">What You Will Master in This Level:</h3>
+            <div className="p-7 space-y-4 overflow-y-auto flex-1">
+              <h3 className="text-xl font-black text-white">
+                What You Will Master in {levelConfig.title}:
+              </h3>
               <ul className="space-y-3">
-                {outcomesList.map((outcome, idx) => (
-                  <li key={idx} className="flex items-start gap-3 bg-gray-950/60 p-4 rounded-lg border border-gray-800">
-                    <span className="text-purple-400 font-bold text-lg">✦</span>
+                {levelConfig.learningOutcomes.map((outcome, idx) => (
+                  <li
+                    key={idx}
+                    className="flex items-start gap-3 bg-gray-950/70 p-4 rounded-xl border border-gray-800"
+                  >
+                    <span className="text-purple-400 font-black text-base flex-shrink-0">✦</span>
                     <span className="text-gray-300 text-sm leading-relaxed">{outcome}</span>
                   </li>
                 ))}
               </ul>
             </div>
-            <div className="px-6 py-4 border-t border-gray-800 bg-gray-950 flex justify-end flex-shrink-0">
-              <button onClick={() => setIsOutcomesOpen(false)} className="px-8 py-2.5 rounded-md bg-purple-600 hover:bg-purple-500 text-white font-black uppercase tracking-widest transition-all cursor-pointer">Back to Game</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* --- CLOUD OPERATOR MANUAL MODAL --- */}
-      {isGuideOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-950/95 backdrop-blur-md">
-          <div className="w-full max-w-5xl h-[78vh] flex flex-col rounded-2xl border border-cyan-500/40 bg-gray-900/80 shadow-[0_0_40px_rgba(6,182,212,0.25)] overflow-hidden">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-cyan-500/20 bg-gray-950/70">
-              <h2 className="text-2xl font-black text-cyan-300">CLOUD OPERATOR'S MANUAL</h2>
-              <span className="text-[10px] uppercase text-cyan-500/80 border border-cyan-500/30 px-3 py-1 rounded-full">Simulation Paused</span>
-            </div>
-            <div className="flex flex-1 min-h-0">
-              <nav className="w-56 border-r border-purple-500/20 bg-gray-950/60 p-3 flex flex-col gap-2">
-                {MANUAL_TABS.map((tab) => (
-                  <button key={tab.id} onClick={() => setActivePage(tab.id)} className={`text-left px-3 py-3 rounded-lg text-xs uppercase border cursor-pointer ${activePage === tab.id ? 'bg-cyan-950/70 border-cyan-400 text-cyan-200' : 'bg-gray-900/40 border-gray-800 text-gray-400'}`}>
-                    <span className="flex justify-between">{tab.label} {tab.locked && '🔒'}</span>
-                  </button>
-                ))}
-              </nav>
-              <div className="flex-1 overflow-y-auto p-8">
-                {activeTab.locked ? (
-                  <div className="text-center mt-20">
-                    <div className="text-6xl mb-4">🔒</div>
-                    <p className="text-lg text-purple-200">{activeTab.unlockHint}</p>
-                    <p className="mt-2 text-xs uppercase tracking-widest text-gray-500">Classified until next review</p>
-                  </div>
-                ) : activePage === 1 ? (
-                  <div className="space-y-5 max-w-3xl">
-                    <h3 className="text-3xl font-black text-cyan-300">How to Play: The Basics</h3>
-                    <p className="text-gray-300 text-sm leading-relaxed mb-6">Welcome to Cloud Ops. You are the Chief Systems Architect. A massive wave of users is about to visit your website. If you don't build a strong enough server network, the website will crash.</p>
-                    <div className="space-y-4">
-                      <div className="bg-gray-900/80 p-4 border-l-4 border-cyan-500 rounded shadow-md"><h4 className="text-cyan-400 font-bold uppercase tracking-widest text-sm mb-1">Step 1: Buy Hardware</h4><p className="text-gray-400 text-sm">Use your starting budget to purchase Virtual Machines and Load Balancers.</p></div>
-                      <div className="bg-gray-900/80 p-4 border-l-4 border-purple-500 rounded shadow-md"><h4 className="text-purple-400 font-bold uppercase tracking-widest text-sm mb-1">Step 2: Connect the Cables</h4><p className="text-gray-400 text-sm">Hardware is useless if not routed! <strong>Click a dot at the bottom of a Load Balancer, and drag it to the top of a Virtual Machine.</strong> Watch your "Capacity" rise.</p></div>
-                      <div className="bg-gray-900/80 p-4 border-l-4 border-green-500 rounded shadow-md"><h4 className="text-green-400 font-bold uppercase tracking-widest text-sm mb-1">Step 3: Survive the Spike</h4><p className="text-gray-400 text-sm">Click 'Initiate Traffic'. If your Traffic exceeds Capacity, you get <strong>5 seconds</strong> to deploy a new server before the system crashes!</p></div>
-                    </div>
-                  </div>
-                ) : activePage === 3 ? (
-                  <div className="space-y-5 max-w-3xl">
-                    <h3 className="text-3xl font-black text-orange-300">Database Scaling & I/O Limits</h3>
-                    <p className="text-gray-300 text-sm leading-relaxed mb-6">In Level 2, databases handle data persistence. However, they come with strict processing constraints.</p>
-                    <div className="space-y-4">
-                      <div className="bg-gray-900/80 p-4 border-l-4 border-orange-500 rounded shadow-md"><h4 className="text-orange-400 font-bold uppercase tracking-widest text-sm mb-1">The 250 RPS Bottleneck</h4><p className="text-gray-400 text-sm">PostgreSQL Databases max out at <strong>250 RPS</strong>. Exceeding this limit causes immediate system overload and failure.</p></div>
-                      <div className="bg-gray-900/80 p-4 border-l-4 border-cyan-500 rounded shadow-md"><h4 className="text-cyan-400 font-bold uppercase tracking-widest text-sm mb-1">Splitting Your Traffic</h4><p className="text-gray-400 text-sm">Deploy multiple databases and distribute your Virtual Machines across them so no single database crosses the 250 RPS threshold.</p></div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-6 max-w-3xl">
-                    <h3 className="text-3xl font-black text-white">The Restaurant Analogy</h3>
-                    <p className="text-gray-300 text-sm leading-relaxed mb-6">Think of incoming web traffic as a massive crowd of hungry customers rushing into a restaurant. Your job is to staff the kitchen so nobody waits too long.</p>
-                    <div className="grid sm:grid-cols-2 gap-6">
-                      <div className="bg-cyan-950/20 border border-cyan-500/30 p-5 rounded-lg"><div className="text-3xl mb-3">🖥️</div><h4 className="text-xl font-bold text-cyan-300 mb-1">Virtual Machine (VM)</h4><p className="text-xs uppercase tracking-widest text-cyan-500 mb-3">"The Chef"</p><p className="text-sm text-gray-400 leading-relaxed">The VM processes the data. Each VM gives you exactly <strong>100 RPS</strong> of capacity. Unlinked VMs do nothing!</p></div>
-                      <div className="bg-purple-950/20 border border-purple-500/30 p-5 rounded-lg"><div className="text-3xl mb-3">⚖️</div><h4 className="text-xl font-bold text-purple-300 mb-1">Load Balancer (LB)</h4><p className="text-xs uppercase tracking-widest text-purple-500 mb-3">"The Host"</p><p className="text-sm text-gray-400 leading-relaxed">The LB directs traffic. Each LB routes <strong>400 RPS</strong>, meaning one LB can perfectly manage up to 4 fully wired VMs.</p></div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-            <div className="px-6 py-4 border-t border-cyan-500/20 bg-gray-950/70 flex justify-end">
-              <button onClick={() => setIsGuideOpen(false)} className="px-8 py-3 rounded-md bg-cyan-500 hover:bg-cyan-400 text-black font-black uppercase tracking-widest transition-all cursor-pointer">Close Manual</button>
+            <div className="px-6 py-4 border-t border-gray-800 bg-gray-950 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setIsOutcomesOpen(false)}
+                className="px-7 py-2.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-black text-xs uppercase tracking-widest cursor-pointer"
+              >
+                Back to Canvas
+              </button>
             </div>
           </div>
         </div>
