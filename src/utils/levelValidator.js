@@ -13,6 +13,14 @@ const VALID_DIFFICULTIES = new Set(['Beginner', 'Intermediate', 'Advanced']);
 
 const COLOR_FALLBACK_ORDER = ['cyan', 'purple', 'amber', 'emerald', 'indigo', 'orange', 'rose', 'blue'];
 
+const DEFAULT_STAGE_THEMES = {
+  1: 'Core Pipeline & Basic Flow',
+  2: 'Throughput & Cost/Capacity Trade-offs',
+  3: 'Single-Point Bottleneck Management',
+  4: 'Multi-Tier Load Distribution & Resilience',
+  5: 'Full-System Capstone Surge',
+};
+
 const toSlug = (str, fallback = 'custom-lab') => {
   const cleaned = String(str || '')
     .toLowerCase()
@@ -55,13 +63,11 @@ const roundUpToTen = (num) => Math.ceil(num / 10) * 10;
 /**
  * Computes the minimum cost required to build a valid, fully-linked topology
  * with active capacity >= peakTraffic and zero maxLoadLimit overloads.
- * Matches GameCanvas.jsx evaluateArchitecture rules.
  */
 export const findMinimumSolvableCost = (nodeTypes, peakTraffic) => {
   const tiers = [...new Set(nodeTypes.map((nt) => nt.tier))].sort((a, b) => a - b);
   if (tiers.length < 2) return null;
 
-  // Representative per tier: evaluate each tier's cheapest/first node definition
   const tierNodes = tiers.map((t) => nodeTypes.filter((nt) => nt.tier === t));
 
   const isFeasible = (counts, chosen) => {
@@ -78,12 +84,8 @@ export const findMinimumSolvableCost = (nodeTypes, peakTraffic) => {
       const cTgt = counts[i + 1];
       const maxOut = src.maxOutputs > 0 ? src.maxOutputs : 1;
 
-      // Every upstream node must have enough ports to connect or share downstream
-      // With each source needing >= 1 outgoing edge and target needing >= 1 incoming edge:
-      // Minimum needed ports depends on connecting all targets to some source.
       if (cTgt > cSrc * maxOut) return false;
 
-      // Bottleneck check on target tier (matches exact integer bin packing when maxOut === 1)
       if (typeof tgt.maxLoadLimit === 'number' && tgt.maxLoadLimit > 0) {
         if (maxOut === 1) {
           const perTargetMax = Math.floor(tgt.maxLoadLimit / src.capacity);
@@ -128,13 +130,107 @@ export const findMinimumSolvableCost = (nodeTypes, peakTraffic) => {
   return best;
 };
 
+const buildFallbackQuiz = (levelTitle, normalizedNodes, trafficUnit, peakTraffic) => {
+  const first = normalizedNodes[0];
+  const last = normalizedNodes[normalizedNodes.length - 1];
+  const bottleneck = normalizedNodes.find((n) => typeof n.maxLoadLimit === 'number');
+
+  const q1 = {
+    question: `In ${levelTitle}, which cable direction activates throughput across tiers?`,
+    options: [
+      `Tier 1 (${first.label}) down to Tier ${last.tier} (${last.label})`,
+      `Directly from Tier ${last.tier} back into itself`,
+      'Leaving nodes unlinked on the canvas',
+      `Connecting Tier ${last.tier} up to Tier 1`,
+    ],
+    correctIndex: 0,
+    explanation: `Only nodes connected sequentially from Tier 1 down to Tier ${last.tier} contribute active capacity.`,
+  };
+
+  const q2 = {
+    question: `What happens if incoming demand exceeds active system capacity (up to ${peakTraffic} ${trafficUnit}) for more than 5 seconds?`,
+    options: [
+      'Budget doubles automatically',
+      'SLA fails and the simulation crashes',
+      'Node capacities triple automatically',
+      'Nothing happens at all',
+    ],
+    correctIndex: 1,
+    explanation: `Sustaining load above active capacity (or a node's maxLoadLimit) for >5 seconds triggers SLA failure.`,
+  };
+
+  const q3 = bottleneck
+    ? {
+        question: `Why must you avoid overloading a single ${bottleneck.label} past ${bottleneck.maxLoadLimit} ${trafficUnit}?`,
+        options: [
+          'It deletes your starting budget',
+          `Exceeding ${bottleneck.maxLoadLimit} ${trafficUnit} triggers a bottleneck overload and SLA countdown`,
+          'It disconnects Tier 1 permanently',
+          'It turns all nodes cyan',
+        ],
+        correctIndex: 1,
+        explanation: `${bottleneck.label} enforces a maxLoadLimit of ${bottleneck.maxLoadLimit} ${trafficUnit}; split upstream nodes across multiple instances.`,
+      }
+    : {
+        question: `Why does deploying an unlinked ${last.label} contribute 0 ${trafficUnit}?`,
+        options: [
+          'No traffic path reaches it until connected from upstream',
+          `${last.label} nodes only work in review mode`,
+          'Unlinked nodes have negative cost',
+          'They require a Tier 4 firewall first',
+        ],
+        correctIndex: 0,
+        explanation: `Unlinked nodes sit outside the active Tier 1 → Tier ${last.tier} routing graph and process zero load.`,
+      };
+
+  return [q1, q2, q3];
+};
+
+const validateQuiz = (rawQuiz, levelTitle, normalizedNodes, trafficUnit, peakTraffic, fixes) => {
+  const fallbacks = buildFallbackQuiz(levelTitle, normalizedNodes, trafficUnit, peakTraffic);
+  const valid = [];
+
+  if (Array.isArray(rawQuiz)) {
+    for (const item of rawQuiz) {
+      if (!item || typeof item !== 'object') continue;
+      const question = asNonEmptyString(item.question, '');
+      const options = Array.isArray(item.options)
+        ? item.options.map((o) => String(o ?? '').trim()).filter(Boolean)
+        : [];
+      const rawIdx = Number(item.correctIndex);
+
+      if (question && options.length >= 4 && Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < 4) {
+        valid.push({
+          question,
+          options: options.slice(0, 4),
+          correctIndex: rawIdx,
+          explanation: asNonEmptyString(
+            item.explanation,
+            `Option ${rawIdx + 1} matches the core ${levelTitle} concept.`
+          ),
+        });
+      }
+      if (valid.length === 3) break;
+    }
+  }
+
+  let backfilled = 0;
+  while (valid.length < 3) {
+    valid.push(fallbacks[valid.length]);
+    backfilled++;
+  }
+  if (backfilled > 0) {
+    fixes.push(`Backfilled ${backfilled} checkpoint quiz question(s) for "${levelTitle}".`);
+  }
+
+  return valid;
+};
+
 /**
- * Validates and auto-fixes any AI-generated or imported level JSON so it strictly
- * conforms to the universal presetLevels.js schema and is mathematically solvable.
- *
- * Returns { isValid, level, fixes, warnings, minSolvableCost }.
+ * Validates and auto-fixes any AI-generated or imported stage/level JSON so it strictly
+ * conforms to the universal schema (including 4-tab theory and 3-question quiz) and is solvable.
  */
-export const validateAndFixLevel = (rawLevel) => {
+export const validateAndFixLevel = (rawLevel, stageHint) => {
   const fixes = [];
   const warnings = [];
 
@@ -142,7 +238,6 @@ export const validateAndFixLevel = (rawLevel) => {
     throw new Error('Generated level payload is not a valid JSON object.');
   }
 
-  // 1. Validate & normalize nodeTypes
   if (!Array.isArray(rawLevel.nodeTypes) || rawLevel.nodeTypes.length < 2) {
     throw new Error('Level must contain at least 2 nodeTypes to form a connectable topology.');
   }
@@ -224,11 +319,10 @@ export const validateAndFixLevel = (rawLevel) => {
     return out;
   });
 
-  // 2. Enforce strictly sequential tiers: 1, 2, (optional 3) without skipped tiers
+  // Enforce sequential dense tiers: 1, 2, (optional 3)
   normalizedNodes.sort((a, b) => a.tier - b.tier);
   const uniqueTiers = [...new Set(normalizedNodes.map((n) => n.tier))].sort((a, b) => a - b);
 
-  // If multiple nodes somehow share a tier and we only have 1 tier total, spread them sequentially
   if (uniqueTiers.length === 1) {
     normalizedNodes.forEach((n, idx) => {
       n.tier = idx + 1;
@@ -255,7 +349,6 @@ export const validateAndFixLevel = (rawLevel) => {
   const finalTiers = [...new Set(normalizedNodes.map((n) => n.tier))].sort((a, b) => a - b);
   const highestTier = finalTiers[finalTiers.length - 1];
 
-  // 3. Enforce maxOutputs & validate maxLoadLimit relative to upstream capacity
   normalizedNodes.forEach((node) => {
     if (node.tier === highestTier) {
       node.maxOutputs = 0;
@@ -265,7 +358,7 @@ export const validateAndFixLevel = (rawLevel) => {
 
     if (node.tier === 1 && typeof node.maxLoadLimit === 'number') {
       delete node.maxLoadLimit;
-      fixes.push(`Removed maxLoadLimit from Tier 1 node "${node.label}" (entry tier has no incoming feeders).`);
+      fixes.push(`Removed maxLoadLimit from Tier 1 node "${node.label}".`);
     } else if (node.tier > 1 && typeof node.maxLoadLimit === 'number') {
       const prevTierNodes = normalizedNodes.filter((n) => n.tier === node.tier - 1);
       const minUpstream = prevTierNodes.length
@@ -274,48 +367,59 @@ export const validateAndFixLevel = (rawLevel) => {
       if (minUpstream > 0 && node.maxLoadLimit < minUpstream) {
         const raised = roundUpToTen(Math.ceil(minUpstream * 1.1));
         fixes.push(
-          `Raised "${node.label}" maxLoadLimit from ${node.maxLoadLimit} to ${raised} so at least 1 upstream node can connect safely.`
+          `Raised "${node.label}" maxLoadLimit from ${node.maxLoadLimit} to ${raised} so at least 1 upstream node can connect.`
         );
         node.maxLoadLimit = raised;
       }
     }
   });
 
-  // 4. Normalize traffic, duration, and identity fields
+  const stage = clampInt(rawLevel.stage ?? stageHint, 1, 5, 1);
+  const stageTheme = asNonEmptyString(
+    rawLevel.stageTheme,
+    DEFAULT_STAGE_THEMES[stage] || 'Interactive Systems Lab'
+  );
+
   const trafficUnit = asNonEmptyString(rawLevel.trafficUnit || normalizedNodes[0].unit, 'RPS')
     .toUpperCase()
     .slice(0, 6);
   const durationSeconds = clampInt(rawLevel.durationSeconds, 30, 180, 60);
   const baseTraffic = clampInt(rawLevel.baseTraffic, 20, 5000, 100);
-  let peakTraffic = clampInt(rawLevel.peakTraffic, baseTraffic + 100, 10000, Math.max(baseTraffic + 300, 750));
+  let peakTraffic = clampInt(
+    rawLevel.peakTraffic,
+    baseTraffic + 100,
+    10000,
+    Math.max(baseTraffic + 300, 750)
+  );
 
-  const title = asNonEmptyString(rawLevel.title, 'Custom Architecture Lab').replace(
-    /^level\s*\d+\s*[:\-–]\s*/i,
+  const title = asNonEmptyString(rawLevel.title, `Stage ${stage} Architecture Lab`).replace(
+    /^(level|stage)\s*\d+\s*[:\-–]\s*/i,
     ''
   );
   const topic = asNonEmptyString(rawLevel.topic, 'Custom Systems');
   const difficulty = VALID_DIFFICULTIES.has(rawLevel.difficulty)
     ? rawLevel.difficulty
-    : 'Intermediate';
+    : stage <= 1
+      ? 'Beginner'
+      : stage <= 3
+        ? 'Intermediate'
+        : 'Advanced';
   const accentColor =
     typeof rawLevel.accentColor === 'string' && VALID_COLORS.has(rawLevel.accentColor.toLowerCase())
       ? rawLevel.accentColor.toLowerCase()
       : normalizedNodes[normalizedNodes.length - 1].color;
 
-  const id = toSlug(rawLevel.id || `${topic}-${title}`, `custom-${Date.now()}`);
+  const id = toSlug(rawLevel.id || `${topic}-s${stage}-${title}`, `custom-s${stage}-${Date.now()}`);
 
-  // 5. Solvability check & budget auto-buffer (+25%)
+  // Solvability check & budget auto-buffer (+25%)
   let solution = findMinimumSolvableCost(normalizedNodes, peakTraffic);
   if (!solution) {
-    // Fallback if AI generated unrealistic peakTraffic relative to node capacities
     const singleChainCap = finalTiers.reduce((acc, t) => {
       const first = normalizedNodes.find((n) => n.tier === t);
       return acc + (first ? first.capacity : 0);
     }, 0);
     const adjustedPeak = Math.max(baseTraffic + 100, roundUpToTen(Math.round(singleChainCap * 1.4)));
-    fixes.push(
-      `Scaled peakTraffic from ${peakTraffic} to ${adjustedPeak} ${trafficUnit} to keep the topology solvable.`
-    );
+    fixes.push(`Scaled peakTraffic from ${peakTraffic} to ${adjustedPeak} ${trafficUnit} for solvability.`);
     peakTraffic = adjustedPeak;
     solution = findMinimumSolvableCost(normalizedNodes, peakTraffic);
   }
@@ -327,20 +431,14 @@ export const validateAndFixLevel = (rawLevel) => {
   if (budget < minSolvableCost) {
     const bufferedBudget = roundUpToTen(Math.ceil(minSolvableCost * 1.25));
     fixes.push(
-      `Increased budget from $${budget} to $${bufferedBudget} (+25% buffer over $${minSolvableCost} minimum solvable cost).`
+      `Increased budget for "${title}" from $${budget} to $${bufferedBudget} (+25% over $${minSolvableCost} min).`
     );
     budget = bufferedBudget;
   } else if (budget === 0) {
     budget = roundUpToTen(Math.ceil(minSolvableCost * 1.25));
   }
 
-  if (budget > minSolvableCost * 3) {
-    warnings.push(
-      `Budget ($${budget}) is very generous relative to minimum solvable cost ($${minSolvableCost}).`
-    );
-  }
-
-  // 6. Validate and enrich 4-tab Theory Deck
+  // Validate 4-tab theory deck
   const rawTheory = rawLevel.theory && typeof rawLevel.theory === 'object' ? rawLevel.theory : {};
   const rawAnalogy = rawTheory.analogy || {};
   const rawCore = rawTheory.coreConcept || {};
@@ -353,7 +451,7 @@ export const validateAndFixLevel = (rawLevel) => {
       if (item && typeof item === 'object' && usedTypeIds.has(item.typeId)) {
         guideItemsById.set(item.typeId, {
           typeId: item.typeId,
-          role: asNonEmptyString(item.role, `Tier component`),
+          role: asNonEmptyString(item.role, 'Tier component'),
           tradeoff: asNonEmptyString(item.tradeoff, 'Balance cost against capacity and downstream load.'),
         });
       }
@@ -381,58 +479,58 @@ export const validateAndFixLevel = (rawLevel) => {
       title: asNonEmptyString(rawAnalogy.title, `Understanding ${title}`),
       summary: asNonEmptyString(
         rawAnalogy.summary,
-        `Think of ${title} like a coordinated multi-stage assembly line where every stage must match incoming demand.`
+        `Think of ${title} like a coordinated multi-stage assembly line matching incoming demand.`
       ),
       details: asStringArray(rawAnalogy.details, [
-        `Incoming work enters at Tier 1 (${normalizedNodes[0].label}) and is routed cleanly toward downstream specialists.`,
-        `Each tier adds capacity only when fully connected from top to bottom.`,
+        `Incoming work enters at Tier 1 (${normalizedNodes[0].label}) and flows cleanly downstream.`,
+        'Every tier contributes capacity only when fully linked end-to-end.',
       ]),
       keyTakeaway: asNonEmptyString(
         rawAnalogy.keyTakeaway,
-        `Balanced routing across every tier prevents congestion and wasted budget.`
+        'Balanced routing across every tier prevents congestion and wasted budget.'
       ),
     },
     coreConcept: {
       title: asNonEmptyString(rawCore.title, `How ${title} Works`),
       summary: asNonEmptyString(
         rawCore.summary,
-        `A structured ${finalTiers.length}-tier architecture separating routing, buffering/processing, and core execution.`
+        `A structured ${finalTiers.length}-tier architecture separating routing, buffering, and core execution.`
       ),
       details: asStringArray(rawCore.details, [
-        `Connect Tier 1 → Tier ${finalTiers.length} cleanly so demand flows end-to-end without idle hardware.`,
-        `Scale horizontally whenever demand approaches a single component's throughput or fan-out ceiling.`,
+        `Connect Tier 1 → Tier ${finalTiers.length} cleanly so demand flows end-to-end.`,
+        'Scale horizontally whenever demand approaches a component ceiling.',
       ]),
       keyTakeaway: asNonEmptyString(
         rawCore.keyTakeaway,
-        `Strict tier-to-tier wiring turns independent nodes into a resilient end-to-end pipeline.`
+        'Strict tier-to-tier wiring turns independent nodes into a resilient pipeline.'
       ),
     },
     componentsGuide: {
       title: asNonEmptyString(rawGuide.title, 'Component Roles & Cost Trade-offs'),
       summary: asNonEmptyString(
         rawGuide.summary,
-        `Review each node's cost, capacity, and optional bottleneck limit before building.`
+        'Review each node’s cost, capacity, and optional bottleneck limit before building.'
       ),
       items: componentsGuideItems,
       keyTakeaway: asNonEmptyString(
         rawGuide.keyTakeaway,
-        `Minimum solvable build costs approximately $${minSolvableCost} — your $${budget} budget leaves room to optimize.`
+        `Minimum solvable build costs $${minSolvableCost} — your $${budget} budget leaves room to optimize.`
       ),
     },
     bottleneckRule: {
       title: asNonEmptyString(rawBottleneck.title, 'Capacity & Bottleneck Threshold'),
       summary: asNonEmptyString(
         rawBottleneck.summary,
-        `Overloading total capacity or exceeding a node's maxLoadLimit starts a 5-second SLA crash countdown.`
+        'Overloading total capacity or exceeding a node’s maxLoadLimit starts a 5-second SLA crash countdown.'
       ),
       threshold: asNonEmptyString(rawBottleneck.threshold, defaultThreshold),
       whyItHappens: asStringArray(rawBottleneck.whyItHappens, [
-        `When demand exceeds available processing capacity, queues back up and latency spikes past SLA thresholds.`,
-        `Unbalanced fan-in concentrates load on a single constrained node instead of spreading it across siblings.`,
+        'When demand exceeds capacity, queues back up and latency spikes past SLA.',
+        'Unbalanced fan-in concentrates load on one constrained node.',
       ]),
       prevention: asNonEmptyString(
         rawBottleneck.prevention,
-        `Keep active capacity above ${peakTraffic} ${trafficUnit}${
+        `Keep active capacity ≥ ${peakTraffic} ${trafficUnit}${
           bottleneckNode
             ? ` and distribute feeders so every ${bottleneckNode.label} stays ≤ ${bottleneckNode.maxLoadLimit} ${trafficUnit}.`
             : '.'
@@ -441,8 +539,13 @@ export const validateAndFixLevel = (rawLevel) => {
     },
   };
 
+  // Validate 3-question Checkpoint Quiz
+  const quiz = validateQuiz(rawLevel.quiz, title, normalizedNodes, trafficUnit, peakTraffic, fixes);
+
   const level = {
     id,
+    stage,
+    stageTheme,
     topic,
     title,
     difficulty,
@@ -454,7 +557,7 @@ export const validateAndFixLevel = (rawLevel) => {
     accentColor,
     storyBriefing: asNonEmptyString(
       rawLevel.storyBriefing,
-      `Your ${topic} stack is facing a surge up to ${peakTraffic} ${trafficUnit}. Design a resilient topology within $${budget} to survive ${durationSeconds} seconds!`
+      `Your ${topic} stack faces a surge up to ${peakTraffic} ${trafficUnit}. Design a resilient topology within $${budget} to survive ${durationSeconds} seconds!`
     ),
     objective: asNonEmptyString(
       rawLevel.objective,
@@ -466,20 +569,20 @@ export const validateAndFixLevel = (rawLevel) => {
     ),
     hint: asNonEmptyString(
       rawLevel.hint,
-      `Plan a complete Tier 1 → Tier ${finalTiers.length} path delivering at least ${peakTraffic} ${trafficUnit}${
+      `Plan a complete Tier 1 → Tier ${finalTiers.length} path delivering ≥ ${peakTraffic} ${trafficUnit}${
         bottleneckNode ? ` and split load across multiple ${bottleneckNode.label} nodes.` : '.'
       }`
     ),
     learningOutcomes: asStringArray(rawLevel.learningOutcomes, [
       `Understand how ${title} coordinates work across ${finalTiers.length} architectural tiers.`,
       `Balance component costs against throughput capacity under a $${budget} budget.`,
-      `Diagnose and eliminate overload bottlenecks using live utilization bars.`,
+      'Diagnose and eliminate overload bottlenecks using live utilization bars.',
     ]),
     theory,
+    quiz,
     nodeTypes: normalizedNodes,
   };
 
-  // Preserve custom metadata if already attached
   if (rawLevel.isCustom) level.isCustom = true;
   if (rawLevel.createdAt) level.createdAt = rawLevel.createdAt;
   if (rawLevel.promptSource) level.promptSource = rawLevel.promptSource;
@@ -495,13 +598,102 @@ export const validateAndFixLevel = (rawLevel) => {
 };
 
 /**
- * Strips runtime/custom metadata so exported JSON can be pasted directly into presetLevels.js.
+ * Validates and auto-fixes an entire 5-Stage Subject Track JSON.
  */
+export const validateAndFixTrack = (rawTrack) => {
+  if (!rawTrack || typeof rawTrack !== 'object') {
+    throw new Error('Generated track payload is not a valid JSON object.');
+  }
+
+  if (!Array.isArray(rawTrack.stages) || rawTrack.stages.length === 0) {
+    throw new Error('Generated track must contain a non-empty "stages" array.');
+  }
+
+  const topic = asNonEmptyString(rawTrack.topic || rawTrack.title, 'Custom Systems');
+  const title = asNonEmptyString(rawTrack.title, topic);
+  const accentColor =
+    typeof rawTrack.accentColor === 'string' && VALID_COLORS.has(rawTrack.accentColor.toLowerCase())
+      ? rawTrack.accentColor.toLowerCase()
+      : 'cyan';
+  const trackSlug = toSlug(rawTrack.id || title, `custom-track-${Date.now()}`);
+  const allFixes = [];
+  const allWarnings = [];
+  const minSolvableCosts = [];
+
+  const usedStageIds = new Set();
+  const validatedStages = rawTrack.stages.slice(0, 5).map((rawStage, idx) => {
+    const stageNum = idx + 1;
+    const res = validateAndFixLevel(
+      {
+        ...rawStage,
+        topic: rawStage.topic || topic,
+        accentColor: rawStage.accentColor || accentColor,
+        stage: stageNum,
+        isCustom: rawTrack.isCustom,
+        modelUsed: rawTrack.modelUsed,
+      },
+      stageNum
+    );
+
+    let stageId = res.level.id;
+    if (usedStageIds.has(stageId)) {
+      stageId = `${trackSlug}-s${stageNum}`;
+      res.level.id = stageId;
+    }
+    usedStageIds.add(stageId);
+
+    allFixes.push(...res.fixes.map((f) => `[S${stageNum}] ${f}`));
+    allWarnings.push(...res.warnings.map((w) => `[S${stageNum}] ${w}`));
+    minSolvableCosts.push(res.minSolvableCost);
+    return res.level;
+  });
+
+  const track = {
+    id: trackSlug,
+    topic,
+    title,
+    description: asNonEmptyString(
+      rawTrack.description,
+      `A ${validatedStages.length}-stage guided systems track exploring ${topic} from core pipeline fundamentals to full-system capstone surges.`
+    ),
+    icon: asNonEmptyString(rawTrack.icon, '🧩'),
+    accentColor,
+    difficultyRange: asNonEmptyString(rawTrack.difficultyRange, 'Beginner → Advanced'),
+    estimatedMinutes: clampInt(rawTrack.estimatedMinutes, 10, 90, validatedStages.length * 7),
+    stages: validatedStages,
+  };
+
+  if (rawTrack.isCustom) track.isCustom = true;
+  if (rawTrack.createdAt) track.createdAt = rawTrack.createdAt;
+  if (rawTrack.promptSource) track.promptSource = rawTrack.promptSource;
+  if (rawTrack.modelUsed) track.modelUsed = rawTrack.modelUsed;
+
+  return {
+    isValid: true,
+    track,
+    fixes: allFixes,
+    warnings: allWarnings,
+    minSolvableCosts,
+  };
+};
+
 export const stripForExport = (level) => {
   const clean = { ...level };
   delete clean.isCustom;
   delete clean.createdAt;
   delete clean.promptSource;
   delete clean.modelUsed;
+  return clean;
+};
+
+export const stripTrackForExport = (track) => {
+  const clean = { ...track };
+  delete clean.isCustom;
+  delete clean.createdAt;
+  delete clean.promptSource;
+  delete clean.modelUsed;
+  if (Array.isArray(clean.stages)) {
+    clean.stages = clean.stages.map(stripForExport);
+  }
   return clean;
 };

@@ -9,6 +9,7 @@ import ReactFlow, {
 } from 'reactflow';
 import 'reactflow/dist/style.css';
 import DynamicNode from './components/DynamicNode';
+import AiTutorDrawer from './components/AiTutorDrawer';
 import { getLevelById } from './data/presetLevels';
 import { stripForExport } from './utils/levelValidator';
 
@@ -35,7 +36,6 @@ const evaluateArchitecture = (nodes, edges, levelConfig, traffic, phase) => {
   const minTier = allTiers[0] ?? 1;
   const maxTier = allTiers[allTiers.length - 1] ?? 1;
 
-  // Keep only strictly tier-to-tier edges (tier N -> tier N+1)
   const validOutgoing = new Map();
   const validIncoming = new Map();
   nodes.forEach((n) => {
@@ -56,7 +56,7 @@ const evaluateArchitecture = (nodes, edges, levelConfig, traffic, phase) => {
     }
   });
 
-  // Reachability top-down (from minTier)
+  // Top-down reachability
   const reachableFromTop = new Set();
   const topQueue = nodes
     .filter((n) => nodeTypeMap.get(n.data.typeId)?.tier === minTier)
@@ -72,7 +72,7 @@ const evaluateArchitecture = (nodes, edges, levelConfig, traffic, phase) => {
     }
   }
 
-  // Reachability bottom-up (from maxTier)
+  // Bottom-up reachability
   const reachableFromBottom = new Set();
   const bottomQueue = nodes
     .filter((n) => nodeTypeMap.get(n.data.typeId)?.tier === maxTier)
@@ -88,7 +88,6 @@ const evaluateArchitecture = (nodes, edges, levelConfig, traffic, phase) => {
     }
   }
 
-  // Active nodes lie on a complete minTier -> ... -> maxTier path
   const activeNodeIds = new Set();
   let totalCapacity = 0;
   nodes.forEach((n) => {
@@ -100,7 +99,6 @@ const evaluateArchitecture = (nodes, edges, levelConfig, traffic, phase) => {
     }
   });
 
-  // Calculate per-node load & maxLoadLimit bottleneck checks
   const nodeLoads = {};
   const overloadedNodeIds = new Set();
   const bottleneckMessages = [];
@@ -111,7 +109,6 @@ const evaluateArchitecture = (nodes, edges, levelConfig, traffic, phase) => {
     if (!cfg) return;
 
     if (typeof cfg.maxLoadLimit === 'number' && cfg.maxLoadLimit > 0) {
-      // Exact structural wired load fed by incoming valid edges (splits evenly if feeder has multiple outputs)
       let wiredLoad = 0;
       for (const e of validIncoming.get(n.id) || []) {
         const src = nodeById.get(e.source);
@@ -140,7 +137,6 @@ const evaluateArchitecture = (nodes, edges, levelConfig, traffic, phase) => {
         nodeLoads[n.id] = 0;
       }
     } else {
-      // BUILD phase: show downstream count-based preview or 0
       nodeLoads[n.id] = 0;
     }
   });
@@ -164,13 +160,20 @@ const formatTime = (seconds) => {
   return `${m}:${s}`;
 };
 
-const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
+const GameCanvas = ({
+  level,
+  onExit,
+  onNextLevel,
+  hasNextLevel = false,
+  onStageComplete,
+}) => {
   const levelConfig = useMemo(
     () => (typeof level === 'object' && level !== null ? level : getLevelById(level)),
     [level]
   );
 
   const unit = levelConfig.trafficUnit || 'RPS';
+  const quizQuestions = useMemo(() => levelConfig.quiz || [], [levelConfig]);
 
   const nodeTypeMap = useMemo(
     () => new Map(levelConfig.nodeTypes.map((nt) => [nt.typeId, nt])),
@@ -200,23 +203,59 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
   const [nodes, setNodes] = useState([]);
   const [edges, setEdges] = useState([]);
 
-  // Modals — Theory Deck opens BEFORE simulation starts
-  const [isTheoryOpen, setIsTheoryOpen] = useState(true);
+  // Pre-simulation Theory Deck -> Checkpoint Quiz -> Canvas
+  const [isDeckOpen, setIsDeckOpen] = useState(true);
+  const [deckMode, setDeckMode] = useState('THEORY'); // 'THEORY' | 'QUIZ'
   const [activeTheoryTab, setActiveTheoryTab] = useState('analogy');
   const [visitedTabs, setVisitedTabs] = useState(() => new Set(['analogy']));
+  const [quizAnswers, setQuizAnswers] = useState({}); // { [qIndex]: optionIndex }
+  const [quizUnlocked, setQuizUnlocked] = useState(false);
+
   const [isMissionOpen, setIsMissionOpen] = useState(false);
   const [isOutcomesOpen, setIsOutcomesOpen] = useState(false);
+  const [isTutorOpen, setIsTutorOpen] = useState(false);
 
-  // Toast feedback for invalid connections / actions
   const [toast, setToast] = useState(null);
   const [copiedJson, setCopiedJson] = useState(false);
   const toastTimerRef = useRef(null);
+  const completedReportedRef = useRef(false);
 
   const showToast = useCallback((message, tone = 'error') => {
     setToast({ message, tone });
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(null), 3200);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Quiz scoring
+  const answeredCount = Object.keys(quizAnswers).length;
+  const correctCount = useMemo(() => {
+    return quizQuestions.reduce((acc, q, idx) => {
+      return acc + (quizAnswers[idx] === q.correctIndex ? 1 : 0);
+    }, 0);
+  }, [quizQuestions, quizAnswers]);
+  const passThreshold = Math.min(2, quizQuestions.length);
+  const quizPassed = quizQuestions.length === 0 || correctCount >= passThreshold;
+  const allQuizAnswered = answeredCount >= quizQuestions.length;
+
+  const handleSelectQuizOption = (qIdx, optionIdx) => {
+    if (quizAnswers[qIdx] !== undefined) return; // Lock answer for immediate feedback
+    setQuizAnswers((prev) => ({ ...prev, [qIdx]: optionIdx }));
+  };
+
+  const handleRetryQuiz = () => {
+    setQuizAnswers({});
+  };
+
+  const handleLaunchCanvasFromQuiz = () => {
+    setQuizUnlocked(true);
+    setIsDeckOpen(false);
+  };
 
   const handleExportLevelJson = useCallback(async () => {
     const formatted = JSON.stringify(stripForExport(levelConfig), null, 2);
@@ -234,21 +273,15 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
         document.body.removeChild(textarea);
       }
       setCopiedJson(true);
-      showToast('Lab JSON copied to clipboard — ready to paste into presetLevels.js!', 'info');
+      showToast('Stage JSON copied to clipboard!', 'info');
       setTimeout(() => setCopiedJson(false), 2200);
     } catch {
       showToast('Clipboard access blocked. Try exporting from the Lab Hub.', 'error');
     }
   }, [levelConfig, showToast]);
 
-  useEffect(() => {
-    return () => {
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    };
-  }, []);
-
   const resetLevel = useCallback(
-    (openTheory = false) => {
+    (reopenTheory = false) => {
       setPhase('BUILD');
       setBudget(levelConfig.budget);
       setTimeLeft(levelConfig.durationSeconds);
@@ -261,8 +294,9 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
       setEdges([]);
       setShowHint(false);
       setToast(null);
-      if (openTheory) {
-        setIsTheoryOpen(true);
+      if (reopenTheory) {
+        setIsDeckOpen(true);
+        setDeckMode('THEORY');
         setActiveTheoryTab('analogy');
         setVisitedTabs(new Set(['analogy']));
       }
@@ -280,7 +314,6 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
     });
   }, []);
 
-  // --- Deletion & Refund Engine ---
   const requestDelete = useCallback(
     (id, _typeId, cost) => {
       if (phase !== 'BUILD' && phase !== 'LIVE') return;
@@ -302,7 +335,6 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
   const onNodesChange = useCallback((changes) => setNodes((nds) => applyNodeChanges(changes, nds)), []);
   const onEdgesChange = useCallback((changes) => setEdges((eds) => applyEdgeChanges(changes, eds)), []);
 
-  // Strict tier-to-tier connection enforcement (tier 1 -> tier 2 -> tier 3)
   const onConnect = useCallback(
     (params) => {
       if (phase === 'WON' || phase === 'FAILED' || phase === 'REVIEW') return;
@@ -356,7 +388,7 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
         );
         if (isPortBusy) {
           showToast(
-            `${sourceCfg.label} output port is already occupied. Use another bottom port!`,
+            `${sourceCfg.label} output port is occupied. Use another bottom port!`,
             'warning'
           );
           return eds;
@@ -386,16 +418,14 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
     [phase, showToast]
   );
 
-  // Live graph evaluation
   const evaluation = useMemo(
     () => evaluateArchitecture(nodes, edges, levelConfig, traffic, phase),
     [nodes, edges, levelConfig, traffic, phase]
   );
 
   const capacity = evaluation.totalCapacity;
-  const isPaused = isTheoryOpen || isMissionOpen || isOutcomesOpen;
+  const isPaused = isDeckOpen || isMissionOpen || isOutcomesOpen;
 
-  // Inject live metrics & callbacks into React Flow node data without setNodes loops
   const nodesWithMetrics = useMemo(() => {
     const canDelete = phase === 'BUILD' || phase === 'LIVE';
     const refundLabel = phase === 'BUILD' ? 'Refund 100%' : 'Refund 50%';
@@ -419,6 +449,14 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
       };
     });
   }, [nodes, nodeTypeMap, evaluation, phase, requestDelete]);
+
+  // Report stage completion to parent once per win
+  useEffect(() => {
+    if (phase === 'WON' && !completedReportedRef.current && onStageComplete) {
+      completedReportedRef.current = true;
+      onStageComplete(levelConfig.id);
+    }
+  }, [phase, levelConfig.id, onStageComplete]);
 
   // Simulation loop
   useEffect(() => {
@@ -481,7 +519,63 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
     return () => clearInterval(loop);
   }, [phase, isPaused, timeLeft, capacity, evaluation, levelConfig, unit]);
 
-  // Spawn node in a clean row by tier
+  // Live snapshot injected into AI Study Mentor
+  const canvasSnapshot = useMemo(() => {
+    const nodeById = new Map(nodes.map((n) => [n.id, n]));
+    const uiMode = isDeckOpen ? deckMode : isMissionOpen ? 'MISSION' : isOutcomesOpen ? 'OUTCOMES' : 'CANVAS';
+
+    return {
+      uiMode,
+      phase,
+      budget,
+      startingBudget: levelConfig.budget,
+      traffic,
+      peakTraffic: levelConfig.peakTraffic,
+      capacity,
+      unit,
+      timeLeft,
+      bottleneckAlerts: evaluation.bottleneckMessages,
+      nodes: nodes.map((n) => {
+        const cfg = nodeTypeMap.get(n.data.typeId);
+        return {
+          label: cfg?.label || n.data.typeId,
+          tier: cfg?.tier || 1,
+          cost: cfg?.cost || 0,
+          capacity: cfg?.capacity || 0,
+          maxLoadLimit: cfg?.maxLoadLimit,
+          currentLoad: evaluation.nodeLoads[n.id] ?? 0,
+          isActive: evaluation.activeNodeIds.has(n.id),
+          isOverloaded: evaluation.overloadedNodeIds.has(n.id),
+        };
+      }),
+      edges: edges.map((e) => {
+        const src = nodeById.get(e.source);
+        const tgt = nodeById.get(e.target);
+        return {
+          sourceLabel: nodeTypeMap.get(src?.data?.typeId)?.label || e.source,
+          targetLabel: nodeTypeMap.get(tgt?.data?.typeId)?.label || e.target,
+        };
+      }),
+    };
+  }, [
+    isDeckOpen,
+    deckMode,
+    isMissionOpen,
+    isOutcomesOpen,
+    phase,
+    budget,
+    levelConfig.budget,
+    levelConfig.peakTraffic,
+    traffic,
+    capacity,
+    unit,
+    timeLeft,
+    evaluation,
+    nodes,
+    edges,
+    nodeTypeMap,
+  ]);
+
   const buyNode = useCallback(
     (nodeType) => {
       if (phase !== 'BUILD' && phase !== 'LIVE') return;
@@ -548,7 +642,7 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
       {/* Toast Feedback */}
       {toast && (
         <div
-          className={`absolute top-24 right-5 z-40 px-4 py-2.5 rounded-lg border text-xs font-bold shadow-xl backdrop-blur-sm max-w-sm transition-all ${
+          className={`absolute top-24 right-5 z-40 px-4 py-2.5 rounded-lg border text-xs font-bold shadow-xl backdrop-blur-sm max-w-sm ${
             toast.tone === 'error'
               ? 'bg-red-950/95 border-red-500 text-red-200'
               : toast.tone === 'warning'
@@ -568,11 +662,11 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
             onClick={onExit}
             className="text-xs font-bold text-gray-400 hover:text-white transition-colors px-2 py-1 rounded border border-gray-800 hover:border-gray-600 cursor-pointer flex-shrink-0"
           >
-            ← Lab Hub
+            ← Roadmap
           </button>
           <div className="min-w-0">
             <div className="text-[10px] font-bold uppercase tracking-widest text-purple-400 truncate">
-              {levelConfig.topic} · {levelConfig.difficulty}
+              {levelConfig.topic} · Stage {levelConfig.stage || 1} · {levelConfig.difficulty}
             </div>
             <div className="text-sm sm:text-base font-black text-cyan-400 tracking-wide truncate">
               {levelConfig.title}
@@ -581,13 +675,16 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
         </div>
 
         {/* Learning Modals Bar */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
-            onClick={() => setIsTheoryOpen(true)}
+            onClick={() => {
+              setDeckMode('THEORY');
+              setIsDeckOpen(true);
+            }}
             className="px-3 py-1.5 bg-cyan-950/80 hover:bg-cyan-900 text-cyan-300 border border-cyan-500/50 rounded text-[11px] font-bold uppercase tracking-wider transition-all cursor-pointer"
           >
-            📖 Theory Deck
+            📖 Theory & Quiz
           </button>
           <button
             type="button"
@@ -602,6 +699,13 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
             className="px-3 py-1.5 bg-purple-950/80 hover:bg-purple-900 text-purple-300 border border-purple-500/40 rounded text-[11px] font-bold uppercase tracking-wider transition-all cursor-pointer"
           >
             🎯 Outcomes
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsTutorOpen((v) => !v)}
+            className="px-3 py-1.5 bg-gradient-to-r from-cyan-950 to-purple-950 hover:from-cyan-900 hover:to-purple-900 text-cyan-200 border border-cyan-500/50 rounded text-[11px] font-bold uppercase tracking-wider transition-all cursor-pointer"
+          >
+            🤖 AI Mentor
           </button>
           {levelConfig.isCustom && (
             <button
@@ -630,10 +734,10 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
             </button>
           ) : phase === 'REVIEW' ? (
             <span className="text-xs text-blue-400 font-bold uppercase tracking-widest px-3 py-1.5 rounded border border-blue-500/40 bg-blue-950/50">
-              Post-Incident Review
+              Review
             </span>
           ) : (
-            <div className="flex flex-col items-center bg-gray-950 px-3 py-1 rounded border border-gray-700 min-w-[76px]">
+            <div className="flex flex-col items-center bg-gray-950 px-3 py-1 rounded border border-gray-700 min-w-[74px]">
               <span className="text-[9px] text-gray-500 tracking-widest uppercase">
                 {isPaused ? 'PAUSED' : 'TIMER'}
               </span>
@@ -643,7 +747,7 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
             </div>
           )}
 
-          <div className="hidden sm:flex items-center gap-4">
+          <div className="hidden xl:flex items-center gap-4">
             <div className="flex flex-col items-end">
               <span className="text-[9px] text-gray-500 tracking-widest">BUDGET</span>
               <span className="text-base text-emerald-400 font-black">${budget}</span>
@@ -702,6 +806,17 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
           <Controls className="bg-gray-900 border border-gray-700 fill-white" />
         </ReactFlow>
 
+        {/* Compact Telemetry Pill on Smaller Screens */}
+        <div className="xl:hidden absolute top-3 left-3 z-10 flex items-center gap-3 bg-gray-950/90 border border-gray-800 rounded-lg px-3 py-1.5 text-[11px] backdrop-blur-sm">
+          <span className="text-emerald-400 font-black">${budget}</span>
+          <span className="text-purple-300 font-bold">
+            {traffic}/{levelConfig.peakTraffic} {unit}
+          </span>
+          <span className={capacity >= levelConfig.peakTraffic ? 'text-cyan-300 font-bold' : 'text-amber-300 font-bold'}>
+            Cap {capacity}
+          </span>
+        </div>
+
         {/* Empty Canvas Guidance */}
         {nodes.length === 0 && !isPaused && phase === 'BUILD' && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10">
@@ -711,7 +826,7 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
                 Canvas Ready — Start Deploying
               </h3>
               <p className="text-xs text-gray-400 leading-relaxed mb-3">
-                Use the dock below to deploy nodes, then drag from a <strong className="text-white">bottom dot</strong> to the <strong className="text-white">top dot</strong> of the next tier:
+                Deploy nodes below, then drag from a <strong className="text-white">bottom dot</strong> to the <strong className="text-white">top dot</strong> of the next tier:
               </p>
               <div className="flex items-center justify-center gap-1.5 flex-wrap text-[11px] font-bold">
                 {sortedNodeTypes.map((nt, idx) => (
@@ -719,9 +834,7 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
                     <span className="px-2 py-1 rounded bg-gray-950 border border-gray-700 text-gray-200">
                       {nt.icon} T{nt.tier} {nt.label}
                     </span>
-                    {idx < sortedNodeTypes.length - 1 && (
-                      <span className="text-cyan-400">→</span>
-                    )}
+                    {idx < sortedNodeTypes.length - 1 && <span className="text-cyan-400">→</span>}
                   </React.Fragment>
                 ))}
               </div>
@@ -729,7 +842,7 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
           </div>
         )}
 
-        {/* Subtle Tier Flow Legend */}
+        {/* Flow Legend */}
         {nodes.length > 0 && (
           <div className="pointer-events-none absolute bottom-3 left-14 z-10 hidden md:flex items-center gap-2 bg-gray-950/85 border border-gray-800 rounded-lg px-3 py-1.5 text-[10px] text-gray-400 backdrop-blur-sm">
             <span className="text-cyan-400 font-bold">Flow:</span>
@@ -753,55 +866,58 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
               SLA FAILED
             </h1>
             <p className="text-red-100 text-base sm:text-lg max-w-xl mb-6">
-              {failureReason || `System overloaded: demand exceeded capacity (${capacity} ${unit}).`}
+              {failureReason || `Demand exceeded active capacity (${capacity} ${unit}).`}
             </p>
             {showHint && (
-              <div className="mb-6 p-4 bg-gray-900/95 border border-amber-500 text-amber-200 rounded-xl max-w-lg text-sm shadow-[0_0_20px_rgba(245,158,11,0.3)]">
+              <div className="mb-6 p-4 bg-gray-900/95 border border-amber-500 text-amber-200 rounded-xl max-w-lg text-sm">
                 <strong className="text-amber-400">HINT: </strong>
                 {levelConfig.hint || theory.bottleneckRule.prevention}
               </div>
             )}
-            <div className="flex flex-wrap justify-center gap-4">
+            <div className="flex flex-wrap justify-center gap-3">
               <button
                 type="button"
                 onClick={() => resetLevel(false)}
-                className="px-7 py-3 bg-red-600 hover:bg-red-500 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+                className="px-6 py-3 bg-red-600 hover:bg-red-500 text-white font-black uppercase tracking-widest rounded-lg cursor-pointer"
               >
-                Retry Lab
+                Retry Stage
               </button>
               <button
                 type="button"
                 onClick={() => setShowHint(true)}
-                className="px-7 py-3 bg-amber-600 hover:bg-amber-500 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+                className="px-6 py-3 bg-amber-600 hover:bg-amber-500 text-white font-black uppercase tracking-widest rounded-lg cursor-pointer"
               >
                 Show Hint
               </button>
               <button
                 type="button"
-                onClick={() => setIsTheoryOpen(true)}
-                className="px-7 py-3 bg-cyan-700 hover:bg-cyan-600 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+                onClick={() => setIsTutorOpen(true)}
+                className="px-6 py-3 bg-purple-600 hover:bg-purple-500 text-white font-black uppercase tracking-widest rounded-lg cursor-pointer"
               >
-                Review Theory
+                🤖 Ask Mentor
               </button>
               <button
                 type="button"
                 onClick={onExit}
-                className="px-7 py-3 bg-gray-800 hover:bg-gray-700 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+                className="px-6 py-3 bg-gray-800 hover:bg-gray-700 text-white font-black uppercase tracking-widest rounded-lg cursor-pointer"
               >
-                Lab Hub
+                Roadmap
               </button>
             </div>
           </div>
         )}
 
-        {/* MISSION ACCOMPLISHED Overlay */}
+        {/* STAGE MASTERED Overlay */}
         {phase === 'WON' && (
           <div className="absolute inset-0 z-20 bg-emerald-950/90 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center">
+            <div className="text-xs font-black uppercase tracking-widest text-emerald-300 mb-2">
+              {levelConfig.topic} · Stage {levelConfig.stage || 1} Complete ✓
+            </div>
             <h1 className="text-5xl sm:text-6xl font-black text-emerald-400 mb-3 drop-shadow-[0_0_24px_rgba(16,185,129,0.75)]">
-              LAB MASTERED
+              STAGE MASTERED
             </h1>
             <p className="text-emerald-100 text-base sm:text-lg mb-6 max-w-xl">
-              Your {levelConfig.topic} architecture survived the {levelConfig.durationSeconds}-second surge with zero SLA crashes!
+              Your architecture survived the {levelConfig.durationSeconds}-second surge with zero SLA crashes!
             </p>
             <div className="grid grid-cols-3 gap-4 mb-8 w-full max-w-md">
               <div className="bg-gray-950/80 border border-emerald-500/40 rounded-xl p-3">
@@ -821,29 +937,29 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
                 </div>
               </div>
             </div>
-            <div className="flex flex-wrap justify-center gap-4">
+            <div className="flex flex-wrap justify-center gap-3">
               {hasNextLevel && (
                 <button
                   type="button"
                   onClick={onNextLevel}
-                  className="px-7 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+                  className="px-7 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-black uppercase tracking-widest rounded-lg cursor-pointer"
                 >
-                  Next Lab →
+                  Next Stage →
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => setPhase('REVIEW')}
-                className="px-7 py-3 bg-cyan-600 hover:bg-cyan-500 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+                className="px-6 py-3 bg-cyan-600 hover:bg-cyan-500 text-white font-black uppercase tracking-widest rounded-lg cursor-pointer"
               >
                 Inspect Topology
               </button>
               <button
                 type="button"
                 onClick={onExit}
-                className="px-7 py-3 bg-gray-800 hover:bg-gray-700 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+                className="px-6 py-3 bg-gray-800 hover:bg-gray-700 text-white font-black uppercase tracking-widest rounded-lg cursor-pointer"
               >
-                Lab Hub
+                Back to Roadmap
               </button>
             </div>
           </div>
@@ -851,12 +967,12 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
       </div>
 
       {/* Bottom Dynamic Deployment Dock */}
-      <footer className="min-h-24 border-t border-gray-800 bg-gray-900 flex flex-wrap items-center justify-center gap-3 p-3 z-10 relative">
+      <footer className="min-h-24 border-t border-gray-800 bg-gray-900 flex flex-wrap items-center justify-center gap-3 p-3 pr-44 z-10 relative">
         {phase === 'REVIEW' ? (
           <button
             type="button"
             onClick={() => setPhase('WON')}
-            className="px-10 py-3 bg-blue-600 hover:bg-blue-500 text-white font-black uppercase tracking-widest rounded-lg transition-all cursor-pointer"
+            className="px-10 py-3 bg-blue-600 hover:bg-blue-500 text-white font-black uppercase tracking-widest rounded-lg cursor-pointer"
           >
             Back to Summary
           </button>
@@ -879,17 +995,13 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
                   <span className="text-2xl leading-none">{nt.icon}</span>
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-black uppercase tracking-wider">
-                        + {nt.label}
-                      </span>
+                      <span className="text-xs font-black uppercase tracking-wider">+ {nt.label}</span>
                       <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-gray-900 border border-gray-700 text-cyan-300">
                         T{nt.tier}
                       </span>
                     </div>
                     <div className="text-[10px] text-gray-400 flex items-center gap-2 mt-0.5">
-                      <span className={affordable ? 'text-emerald-400 font-bold' : ''}>
-                        ${nt.cost}
-                      </span>
+                      <span className={affordable ? 'text-emerald-400 font-bold' : ''}>${nt.cost}</span>
                       <span>· {nt.capacity} {nt.unit || unit}</span>
                       {nt.maxLoadLimit && (
                         <span className="text-amber-300 font-bold">· Max {nt.maxLoadLimit}</span>
@@ -904,7 +1016,7 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
               <button
                 type="button"
                 onClick={() => resetLevel(false)}
-                className="px-4 py-2.5 rounded-xl border border-gray-700 bg-gray-950 hover:bg-gray-800 text-gray-400 hover:text-white text-xs font-bold uppercase tracking-wider transition-all cursor-pointer"
+                className="px-4 py-2.5 rounded-xl border border-gray-700 bg-gray-950 hover:bg-gray-800 text-gray-400 hover:text-white text-xs font-bold uppercase tracking-wider cursor-pointer"
               >
                 ↺ Reset
               </button>
@@ -913,380 +1025,462 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
         )}
       </footer>
 
-      {/* --- 4-TAB THEORY DECK MODAL --- */}
-      {isTheoryOpen && (
+      {/* --- PRE-SIMULATION MODAL: 4-TAB THEORY DECK -> CHECKPOINT QUIZ --- */}
+      {isDeckOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-950/95 backdrop-blur-md">
-          <div className="w-full max-w-5xl max-h-[88vh] h-[680px] flex flex-col rounded-2xl border border-cyan-500/50 bg-gray-900 shadow-[0_0_55px_rgba(6,182,212,0.28)] overflow-hidden">
+          <div className="w-full max-w-5xl max-h-[88vh] h-[700px] flex flex-col rounded-2xl border border-cyan-500/50 bg-gray-900 shadow-[0_0_55px_rgba(6,182,212,0.28)] overflow-hidden">
             {/* Modal Header */}
-            <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-cyan-500/20 bg-gray-950 flex-shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-cyan-500/20 bg-gray-950 flex-shrink-0">
               <div className="min-w-0">
-                <div className="flex items-center gap-2 mb-1">
+                <div className="flex items-center gap-2 mb-1 flex-wrap">
                   <span className="text-[10px] font-black uppercase tracking-widest px-2.5 py-0.5 rounded-full bg-purple-950 border border-purple-500/40 text-purple-300">
-                    {levelConfig.topic}
+                    {levelConfig.topic} · Stage {levelConfig.stage || 1}
                   </span>
                   <span className="text-[10px] font-bold uppercase tracking-widest px-2.5 py-0.5 rounded-full bg-gray-900 border border-gray-700 text-gray-300">
                     {levelConfig.difficulty}
                   </span>
                 </div>
                 <h2 className="text-xl sm:text-2xl font-black text-cyan-300 truncate">
-                  {levelConfig.title} — Theory Deck
+                  {levelConfig.title}
                 </h2>
               </div>
 
-              <div className="flex items-center gap-4 flex-shrink-0">
-                <div className="hidden sm:flex flex-col items-end">
-                  <span className="text-[10px] text-gray-400 uppercase tracking-widest">
-                    Mastery Progress
-                  </span>
-                  <div className="flex items-center gap-2 mt-1">
-                    <div className="w-24 h-2 rounded-full bg-gray-800 overflow-hidden">
-                      <div
-                        className="h-full bg-gradient-to-r from-cyan-400 to-purple-400 transition-all duration-300"
-                        style={{ width: `${(visitedCount / THEORY_TABS.length) * 100}%` }}
-                      />
-                    </div>
-                    <span className="text-xs font-black text-cyan-300">
-                      {visitedCount}/{THEORY_TABS.length}
-                    </span>
-                  </div>
-                </div>
-                {phase === 'LIVE' && (
-                  <span className="text-[10px] uppercase text-amber-300 border border-amber-500/40 bg-amber-950/60 px-3 py-1 rounded-full">
-                    Paused
-                  </span>
-                )}
+              {/* Step Indicator Pills */}
+              <div className="flex items-center gap-2 flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setDeckMode('THEORY')}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider border cursor-pointer ${
+                    deckMode === 'THEORY'
+                      ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                      : 'bg-gray-900 border-gray-700 text-gray-400 hover:text-white'
+                  }`}
+                >
+                  1. Theory ({visitedCount}/4)
+                </button>
+                <span className="text-gray-600">→</span>
+                <button
+                  type="button"
+                  onClick={() => setDeckMode('QUIZ')}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider border cursor-pointer ${
+                    deckMode === 'QUIZ'
+                      ? 'bg-purple-500/25 border-purple-400 text-purple-200'
+                      : quizPassed
+                        ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
+                        : 'bg-gray-900 border-gray-700 text-gray-400 hover:text-white'
+                  }`}
+                >
+                  2. Quiz {quizPassed ? '✓' : `(${correctCount}/${quizQuestions.length})`}
+                </button>
               </div>
             </div>
 
-            {/* Body: 4-Tab Sidebar + Content */}
-            <div className="flex flex-col md:flex-row flex-1 min-h-0">
-              <nav className="md:w-64 border-b md:border-b-0 md:border-r border-gray-800 bg-gray-950/70 p-3 flex md:flex-col gap-2 overflow-x-auto flex-shrink-0">
-                {THEORY_TABS.map((tab, idx) => {
-                  const isActive = activeTheoryTab === tab.id;
-                  const isVisited = visitedTabs.has(tab.id);
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => selectTheoryTab(tab.id)}
-                      className={`flex items-center justify-between gap-2 text-left px-3.5 py-3 rounded-xl border transition-all cursor-pointer min-w-[160px] md:min-w-0 ${
-                        isActive
-                          ? 'bg-cyan-950/80 border-cyan-400 text-cyan-100 shadow-[0_0_16px_rgba(6,182,212,0.2)]'
-                          : 'bg-gray-900/50 border-gray-800 text-gray-400 hover:border-gray-600 hover:text-gray-200'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="text-lg">{tab.icon}</span>
-                        <div className="min-w-0">
-                          <div className="text-xs font-black uppercase tracking-wider truncate">
-                            {idx + 1}. {tab.label}
-                          </div>
-                          <div className="text-[10px] text-gray-400 truncate">
-                            {tab.subtitle}
-                          </div>
-                        </div>
-                      </div>
-                      <span
-                        className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-black flex-shrink-0 border ${
-                          isVisited
-                            ? 'bg-emerald-950 border-emerald-500 text-emerald-300'
-                            : 'bg-gray-950 border-gray-700 text-gray-600'
+            {/* Body: THEORY MODE */}
+            {deckMode === 'THEORY' ? (
+              <div className="flex flex-col md:flex-row flex-1 min-h-0">
+                <nav className="md:w-64 border-b md:border-b-0 md:border-r border-gray-800 bg-gray-950/70 p-3 flex md:flex-col gap-2 overflow-x-auto flex-shrink-0">
+                  {THEORY_TABS.map((tab, idx) => {
+                    const isActive = activeTheoryTab === tab.id;
+                    const isVisited = visitedTabs.has(tab.id);
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => selectTheoryTab(tab.id)}
+                        className={`flex items-center justify-between gap-2 text-left px-3.5 py-3 rounded-xl border transition-all cursor-pointer min-w-[160px] md:min-w-0 ${
+                          isActive
+                            ? 'bg-cyan-950/80 border-cyan-400 text-cyan-100'
+                            : 'bg-gray-900/50 border-gray-800 text-gray-400 hover:border-gray-600 hover:text-gray-200'
                         }`}
                       >
-                        {isVisited ? '✓' : idx + 1}
-                      </span>
-                    </button>
-                  );
-                })}
-
-                {/* Quick Mission Snapshot in Sidebar */}
-                <div className="hidden md:block mt-auto p-3.5 rounded-xl bg-gray-900/70 border border-gray-800 text-[11px] space-y-2">
-                  <div className="text-[10px] font-black uppercase tracking-widest text-gray-400">
-                    Lab Parameters
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-500">Budget</span>
-                    <span className="text-emerald-400 font-bold">${levelConfig.budget}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-500">Duration</span>
-                    <span className="text-cyan-300 font-bold">{levelConfig.durationSeconds}s</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-500">Traffic Ramp</span>
-                    <span className="text-purple-300 font-bold">
-                      {levelConfig.baseTraffic}→{levelConfig.peakTraffic} {unit}
-                    </span>
-                  </div>
-                </div>
-              </nav>
-
-              {/* Tab Content Panel */}
-              <div className="flex-1 overflow-y-auto p-6 sm:p-8">
-                {activeTheoryTab === 'analogy' && (
-                  <div className="space-y-5 max-w-3xl">
-                    <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-cyan-400 bg-cyan-950/60 border border-cyan-500/30 px-3 py-1 rounded-full">
-                      💡 Tab 1 · Real-World Intuition
-                    </div>
-                    <h3 className="text-2xl sm:text-3xl font-black text-white">
-                      {theory.analogy.title}
-                    </h3>
-                    <p className="text-cyan-100 text-base leading-relaxed bg-cyan-950/25 border border-cyan-500/30 p-4 rounded-xl">
-                      {theory.analogy.summary}
-                    </p>
-                    <div className="space-y-3">
-                      {theory.analogy.details.map((paragraph, idx) => (
-                        <div
-                          key={idx}
-                          className="flex gap-3 p-4 rounded-xl bg-gray-950/70 border border-gray-800 text-sm text-gray-300 leading-relaxed"
-                        >
-                          <span className="text-cyan-400 font-black flex-shrink-0">0{idx + 1}</span>
-                          <p>{paragraph}</p>
-                        </div>
-                      ))}
-                    </div>
-                    <div className="p-4 rounded-xl border-l-4 border-cyan-400 bg-gray-950 text-sm text-cyan-200">
-                      <strong className="uppercase tracking-wider text-xs block text-cyan-400 mb-1">
-                        Key Takeaway
-                      </strong>
-                      {theory.analogy.keyTakeaway}
-                    </div>
-                  </div>
-                )}
-
-                {activeTheoryTab === 'coreConcept' && (
-                  <div className="space-y-5 max-w-3xl">
-                    <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-purple-400 bg-purple-950/60 border border-purple-500/30 px-3 py-1 rounded-full">
-                      🧠 Tab 2 · Core Concept
-                    </div>
-                    <h3 className="text-2xl sm:text-3xl font-black text-white">
-                      {theory.coreConcept.title}
-                    </h3>
-                    <p className="text-purple-100 text-base leading-relaxed bg-purple-950/25 border border-purple-500/30 p-4 rounded-xl">
-                      {theory.coreConcept.summary}
-                    </p>
-
-                    {/* Visual Tier Routing Strip */}
-                    <div className="p-4 rounded-xl bg-gray-950 border border-gray-800">
-                      <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-3">
-                        Required Cable Routing Order (Enforced on Canvas)
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {sortedNodeTypes.map((nt, idx) => (
-                          <React.Fragment key={nt.typeId}>
-                            <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-900 border border-gray-700">
-                              <span className="text-xl">{nt.icon}</span>
-                              <div>
-                                <div className="text-[9px] text-cyan-400 font-bold uppercase">
-                                  Tier {nt.tier}
-                                </div>
-                                <div className="text-xs font-bold text-white">{nt.label}</div>
-                              </div>
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="text-lg">{tab.icon}</span>
+                          <div className="min-w-0">
+                            <div className="text-xs font-black uppercase tracking-wider truncate">
+                              {idx + 1}. {tab.label}
                             </div>
-                            {idx < sortedNodeTypes.length - 1 && (
-                              <span className="text-purple-400 font-black text-lg">→</span>
-                            )}
-                          </React.Fragment>
+                            <div className="text-[10px] text-gray-400 truncate">{tab.subtitle}</div>
+                          </div>
+                        </div>
+                        <span
+                          className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-black flex-shrink-0 border ${
+                            isVisited
+                              ? 'bg-emerald-950 border-emerald-500 text-emerald-300'
+                              : 'bg-gray-950 border-gray-700 text-gray-600'
+                          }`}
+                        >
+                          {isVisited ? '✓' : idx + 1}
+                        </span>
+                      </button>
+                    );
+                  })}
+
+                  <div className="hidden md:block mt-auto p-3.5 rounded-xl bg-gray-900/70 border border-gray-800 text-[11px] space-y-2">
+                    <div className="text-[10px] font-black uppercase tracking-widest text-gray-400">
+                      Stage Parameters
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-gray-500">Budget</span>
+                      <span className="text-emerald-400 font-bold">${levelConfig.budget}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-gray-500">Duration</span>
+                      <span className="text-cyan-300 font-bold">{levelConfig.durationSeconds}s</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-gray-500">Peak Load</span>
+                      <span className="text-purple-300 font-bold">
+                        {levelConfig.peakTraffic} {unit}
+                      </span>
+                    </div>
+                  </div>
+                </nav>
+
+                <div className="flex-1 overflow-y-auto p-6 sm:p-8">
+                  {activeTheoryTab === 'analogy' && (
+                    <div className="space-y-5 max-w-3xl">
+                      <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-cyan-400 bg-cyan-950/60 border border-cyan-500/30 px-3 py-1 rounded-full">
+                        💡 Tab 1 · Real-World Intuition
+                      </div>
+                      <h3 className="text-2xl sm:text-3xl font-black text-white">{theory.analogy.title}</h3>
+                      <p className="text-cyan-100 text-base leading-relaxed bg-cyan-950/25 border border-cyan-500/30 p-4 rounded-xl">
+                        {theory.analogy.summary}
+                      </p>
+                      <div className="space-y-3">
+                        {theory.analogy.details.map((paragraph, idx) => (
+                          <div key={idx} className="flex gap-3 p-4 rounded-xl bg-gray-950/70 border border-gray-800 text-sm text-gray-300 leading-relaxed">
+                            <span className="text-cyan-400 font-black flex-shrink-0">0{idx + 1}</span>
+                            <p>{paragraph}</p>
+                          </div>
                         ))}
                       </div>
+                      <div className="p-4 rounded-xl border-l-4 border-cyan-400 bg-gray-950 text-sm text-cyan-200">
+                        <strong className="uppercase tracking-wider text-xs block text-cyan-400 mb-1">Key Takeaway</strong>
+                        {theory.analogy.keyTakeaway}
+                      </div>
                     </div>
+                  )}
 
-                    <div className="space-y-3">
-                      {theory.coreConcept.details.map((paragraph, idx) => (
-                        <div
-                          key={idx}
-                          className="p-4 rounded-xl bg-gray-950/70 border border-gray-800 text-sm text-gray-300 leading-relaxed"
-                        >
-                          {paragraph}
+                  {activeTheoryTab === 'coreConcept' && (
+                    <div className="space-y-5 max-w-3xl">
+                      <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-purple-400 bg-purple-950/60 border border-purple-500/30 px-3 py-1 rounded-full">
+                        🧠 Tab 2 · Core Concept
+                      </div>
+                      <h3 className="text-2xl sm:text-3xl font-black text-white">{theory.coreConcept.title}</h3>
+                      <p className="text-purple-100 text-base leading-relaxed bg-purple-950/25 border border-purple-500/30 p-4 rounded-xl">
+                        {theory.coreConcept.summary}
+                      </p>
+                      <div className="p-4 rounded-xl bg-gray-950 border border-gray-800">
+                        <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-3">
+                          Required Cable Routing Order
                         </div>
-                      ))}
-                    </div>
-
-                    <div className="p-4 rounded-xl border-l-4 border-purple-400 bg-gray-950 text-sm text-purple-200">
-                      <strong className="uppercase tracking-wider text-xs block text-purple-400 mb-1">
-                        Architecture Rule
-                      </strong>
-                      {theory.coreConcept.keyTakeaway}
-                    </div>
-                  </div>
-                )}
-
-                {activeTheoryTab === 'componentsGuide' && (
-                  <div className="space-y-5 max-w-3xl">
-                    <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-emerald-400 bg-emerald-950/60 border border-emerald-500/30 px-3 py-1 rounded-full">
-                      🧩 Tab 3 · Components Guide
-                    </div>
-                    <h3 className="text-2xl sm:text-3xl font-black text-white">
-                      {theory.componentsGuide.title}
-                    </h3>
-                    <p className="text-gray-300 text-sm leading-relaxed">
-                      {theory.componentsGuide.summary}
-                    </p>
-
-                    <div className="grid sm:grid-cols-2 gap-4">
-                      {theory.componentsGuide.items.map((item) => {
-                        const cfg = nodeTypeMap.get(item.typeId);
-                        if (!cfg) return null;
-                        const capPerDollar = cfg.cost > 0 ? (cfg.capacity / cfg.cost).toFixed(1) : '—';
-                        return (
-                          <div
-                            key={item.typeId}
-                            className="p-4 rounded-xl bg-gray-950/85 border border-gray-700 flex flex-col gap-3"
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="flex items-center gap-2.5">
-                                <span className="text-3xl">{cfg.icon}</span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {sortedNodeTypes.map((nt, idx) => (
+                            <React.Fragment key={nt.typeId}>
+                              <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-900 border border-gray-700">
+                                <span className="text-xl">{nt.icon}</span>
                                 <div>
-                                  <div className="text-[10px] uppercase tracking-widest text-cyan-400 font-bold">
-                                    Tier {cfg.tier}
-                                  </div>
-                                  <h4 className="text-base font-black text-white">{cfg.label}</h4>
+                                  <div className="text-[9px] text-cyan-400 font-bold uppercase">Tier {nt.tier}</div>
+                                  <div className="text-xs font-bold text-white">{nt.label}</div>
                                 </div>
                               </div>
-                              <span className="text-sm font-black text-emerald-400 bg-emerald-950/70 border border-emerald-500/40 px-2 py-0.5 rounded">
-                                ${cfg.cost}
-                              </span>
-                            </div>
-
-                            <div className="text-xs font-bold text-purple-300">{item.role}</div>
-
-                            <div className="flex flex-wrap gap-1.5 text-[10px]">
-                              <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-gray-200">
-                                Cap: {cfg.capacity} {cfg.unit || unit}
-                              </span>
-                              <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-cyan-300">
-                                {capPerDollar} {cfg.unit || unit}/$
-                              </span>
-                              {cfg.maxLoadLimit && (
-                                <span className="px-2 py-0.5 rounded bg-amber-950/80 border border-amber-500/50 text-amber-300 font-bold">
-                                  Limit: {cfg.maxLoadLimit} {cfg.unit || unit}
-                                </span>
-                              )}
-                              {cfg.maxOutputs > 0 && (
-                                <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-purple-300">
-                                  {cfg.maxOutputs} out port{cfg.maxOutputs > 1 ? 's' : ''}
-                                </span>
-                              )}
-                            </div>
-
-                            <p className="text-xs text-gray-400 leading-relaxed">{item.tradeoff}</p>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    <div className="p-4 rounded-xl border-l-4 border-emerald-400 bg-gray-950 text-sm text-emerald-200">
-                      <strong className="uppercase tracking-wider text-xs block text-emerald-400 mb-1">
-                        Optimal Sizing Tip
-                      </strong>
-                      {theory.componentsGuide.keyTakeaway}
-                    </div>
-                  </div>
-                )}
-
-                {activeTheoryTab === 'bottleneckRule' && (
-                  <div className="space-y-5 max-w-3xl">
-                    <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-red-400 bg-red-950/60 border border-red-500/30 px-3 py-1 rounded-full">
-                      🚨 Tab 4 · Bottleneck Rule
-                    </div>
-                    <h3 className="text-2xl sm:text-3xl font-black text-white">
-                      {theory.bottleneckRule.title}
-                    </h3>
-
-                    <div className="p-4 rounded-xl bg-red-950/40 border-2 border-red-500/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <span className="text-xs font-bold uppercase tracking-widest text-red-300">
-                        Exact Failure Threshold
-                      </span>
-                      <span className="text-sm font-black text-white bg-red-900/70 px-3 py-1 rounded-lg border border-red-400/50">
-                        {theory.bottleneckRule.threshold}
-                      </span>
-                    </div>
-
-                    <p className="text-gray-300 text-sm leading-relaxed">
-                      {theory.bottleneckRule.summary}
-                    </p>
-
-                    <div className="space-y-2.5">
-                      <div className="text-xs font-black uppercase tracking-widest text-gray-400">
-                        Why It Happens
-                      </div>
-                      {theory.bottleneckRule.whyItHappens.map((point, idx) => (
-                        <div
-                          key={idx}
-                          className="flex gap-3 p-3.5 rounded-xl bg-gray-950/70 border border-gray-800 text-sm text-gray-300 leading-relaxed"
-                        >
-                          <span className="text-red-400 font-black flex-shrink-0">!</span>
-                          <p>{point}</p>
+                              {idx < sortedNodeTypes.length - 1 && <span className="text-purple-400 font-black text-lg">→</span>}
+                            </React.Fragment>
+                          ))}
                         </div>
-                      ))}
+                      </div>
+                      <div className="space-y-3">
+                        {theory.coreConcept.details.map((paragraph, idx) => (
+                          <div key={idx} className="p-4 rounded-xl bg-gray-950/70 border border-gray-800 text-sm text-gray-300 leading-relaxed">
+                            {paragraph}
+                          </div>
+                        ))}
+                      </div>
+                      <div className="p-4 rounded-xl border-l-4 border-purple-400 bg-gray-950 text-sm text-purple-200">
+                        <strong className="uppercase tracking-wider text-xs block text-purple-400 mb-1">Architecture Rule</strong>
+                        {theory.coreConcept.keyTakeaway}
+                      </div>
                     </div>
+                  )}
 
-                    {/* Load Bar Color Key */}
-                    <div className="grid grid-cols-3 gap-3 text-center text-[11px]">
-                      <div className="p-3 rounded-xl bg-gray-950 border border-emerald-500/40">
-                        <div className="h-2 rounded-full bg-emerald-400 mb-2" />
-                        <div className="font-bold text-emerald-300">0 – 74%</div>
-                        <div className="text-gray-500">Healthy</div>
+                  {activeTheoryTab === 'componentsGuide' && (
+                    <div className="space-y-5 max-w-3xl">
+                      <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-emerald-400 bg-emerald-950/60 border border-emerald-500/30 px-3 py-1 rounded-full">
+                        🧩 Tab 3 · Components Guide
                       </div>
-                      <div className="p-3 rounded-xl bg-gray-950 border border-amber-500/40">
-                        <div className="h-2 rounded-full bg-amber-400 mb-2" />
-                        <div className="font-bold text-amber-300">75 – 100%</div>
-                        <div className="text-gray-500">High Load</div>
+                      <h3 className="text-2xl sm:text-3xl font-black text-white">{theory.componentsGuide.title}</h3>
+                      <p className="text-gray-300 text-sm leading-relaxed">{theory.componentsGuide.summary}</p>
+                      <div className="grid sm:grid-cols-2 gap-4">
+                        {theory.componentsGuide.items.map((item) => {
+                          const cfg = nodeTypeMap.get(item.typeId);
+                          if (!cfg) return null;
+                          const capPerDollar = cfg.cost > 0 ? (cfg.capacity / cfg.cost).toFixed(1) : '—';
+                          return (
+                            <div key={item.typeId} className="p-4 rounded-xl bg-gray-950/85 border border-gray-700 flex flex-col gap-2.5">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-center gap-2.5">
+                                  <span className="text-3xl">{cfg.icon}</span>
+                                  <div>
+                                    <div className="text-[10px] uppercase tracking-widest text-cyan-400 font-bold">Tier {cfg.tier}</div>
+                                    <h4 className="text-base font-black text-white">{cfg.label}</h4>
+                                  </div>
+                                </div>
+                                <span className="text-sm font-black text-emerald-400 bg-emerald-950/70 border border-emerald-500/40 px-2 py-0.5 rounded">
+                                  ${cfg.cost}
+                                </span>
+                              </div>
+                              <div className="text-xs font-bold text-purple-300">{item.role}</div>
+                              <div className="flex flex-wrap gap-1.5 text-[10px]">
+                                <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-gray-200">
+                                  Cap: {cfg.capacity} {cfg.unit || unit}
+                                </span>
+                                <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-cyan-300">
+                                  {capPerDollar} {cfg.unit || unit}/$
+                                </span>
+                                {cfg.maxLoadLimit && (
+                                  <span className="px-2 py-0.5 rounded bg-amber-950/80 border border-amber-500/50 text-amber-300 font-bold">
+                                    Limit: {cfg.maxLoadLimit} {cfg.unit || unit}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-gray-400 leading-relaxed">{item.tradeoff}</p>
+                            </div>
+                          );
+                        })}
                       </div>
-                      <div className="p-3 rounded-xl bg-gray-950 border border-red-500/60">
-                        <div className="h-2 rounded-full bg-red-500 animate-pulse mb-2" />
-                        <div className="font-bold text-red-400">&gt; 100%</div>
-                        <div className="text-gray-500">SLA Crash (5s)</div>
+                      <div className="p-4 rounded-xl border-l-4 border-emerald-400 bg-gray-950 text-sm text-emerald-200">
+                        <strong className="uppercase tracking-wider text-xs block text-emerald-400 mb-1">Optimal Sizing Tip</strong>
+                        {theory.componentsGuide.keyTakeaway}
                       </div>
                     </div>
+                  )}
 
-                    <div className="p-4 rounded-xl border-l-4 border-amber-400 bg-gray-950 text-sm text-amber-200">
-                      <strong className="uppercase tracking-wider text-xs block text-amber-400 mb-1">
-                        How To Prevent It
-                      </strong>
-                      {theory.bottleneckRule.prevention}
+                  {activeTheoryTab === 'bottleneckRule' && (
+                    <div className="space-y-5 max-w-3xl">
+                      <div className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-red-400 bg-red-950/60 border border-red-500/30 px-3 py-1 rounded-full">
+                        🚨 Tab 4 · Bottleneck Rule
+                      </div>
+                      <h3 className="text-2xl sm:text-3xl font-black text-white">{theory.bottleneckRule.title}</h3>
+                      <div className="p-4 rounded-xl bg-red-950/40 border-2 border-red-500/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <span className="text-xs font-bold uppercase tracking-widest text-red-300">Failure Threshold</span>
+                        <span className="text-sm font-black text-white bg-red-900/70 px-3 py-1 rounded-lg border border-red-400/50">
+                          {theory.bottleneckRule.threshold}
+                        </span>
+                      </div>
+                      <p className="text-gray-300 text-sm leading-relaxed">{theory.bottleneckRule.summary}</p>
+                      <div className="space-y-2.5">
+                        {theory.bottleneckRule.whyItHappens.map((point, idx) => (
+                          <div key={idx} className="flex gap-3 p-3.5 rounded-xl bg-gray-950/70 border border-gray-800 text-sm text-gray-300 leading-relaxed">
+                            <span className="text-red-400 font-black flex-shrink-0">!</span>
+                            <p>{point}</p>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="p-4 rounded-xl border-l-4 border-amber-400 bg-gray-950 text-sm text-amber-200">
+                        <strong className="uppercase tracking-wider text-xs block text-amber-400 mb-1">How To Prevent It</strong>
+                        {theory.bottleneckRule.prevention}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
-            </div>
+            ) : (
+              /* Body: CHECKPOINT QUIZ MODE */
+              <div className="flex-1 overflow-y-auto p-6 sm:p-8 space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-2xl font-black text-white">Checkpoint Quiz</h3>
+                    <p className="text-xs text-gray-400 mt-1">
+                      Score at least <strong className="text-cyan-300">{passThreshold}/{quizQuestions.length}</strong> to unlock the simulation canvas. Immediate feedback appears after each pick!
+                    </p>
+                  </div>
+                  <div
+                    className={`px-4 py-2 rounded-xl border text-sm font-black ${
+                      quizPassed
+                        ? 'bg-emerald-950/80 border-emerald-400 text-emerald-300'
+                        : allQuizAnswered
+                          ? 'bg-red-950/80 border-red-400 text-red-300'
+                          : 'bg-gray-950 border-gray-700 text-purple-300'
+                    }`}
+                  >
+                    Score: {correctCount} / {quizQuestions.length}
+                    {quizPassed && ' · PASSED ✓'}
+                  </div>
+                </div>
+
+                <div className="space-y-5">
+                  {quizQuestions.map((q, qIdx) => {
+                    const selectedIdx = quizAnswers[qIdx];
+                    const isAnswered = selectedIdx !== undefined;
+                    const isRight = selectedIdx === q.correctIndex;
+
+                    return (
+                      <div
+                        key={qIdx}
+                        className={`p-5 rounded-2xl border transition-all ${
+                          !isAnswered
+                            ? 'bg-gray-950/75 border-gray-800'
+                            : isRight
+                              ? 'bg-emerald-950/20 border-emerald-500/50'
+                              : 'bg-red-950/20 border-red-500/50'
+                        }`}
+                      >
+                        <div className="flex items-start gap-3 mb-3">
+                          <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-[10px] font-black text-cyan-300 flex-shrink-0">
+                            Q{qIdx + 1}
+                          </span>
+                          <p className="text-sm font-bold text-white leading-relaxed">{q.question}</p>
+                        </div>
+
+                        <div className="grid sm:grid-cols-2 gap-2.5">
+                          {q.options.map((opt, optIdx) => {
+                            const isSelected = selectedIdx === optIdx;
+                            const isCorrectOpt = optIdx === q.correctIndex;
+                            let btnStyle = 'bg-gray-900 border-gray-700 text-gray-200 hover:border-cyan-400 hover:bg-gray-800 cursor-pointer';
+                            if (isAnswered) {
+                              if (isCorrectOpt) {
+                                btnStyle = 'bg-emerald-950/90 border-emerald-400 text-emerald-200 cursor-default';
+                              } else if (isSelected) {
+                                btnStyle = 'bg-red-950/90 border-red-400 text-red-200 cursor-default';
+                              } else {
+                                btnStyle = 'bg-gray-950/60 border-gray-800 text-gray-500 cursor-default';
+                              }
+                            }
+
+                            return (
+                              <button
+                                key={optIdx}
+                                type="button"
+                                disabled={isAnswered}
+                                onClick={() => handleSelectQuizOption(qIdx, optIdx)}
+                                className={`text-left px-3.5 py-2.5 rounded-xl border text-xs leading-relaxed flex items-start gap-2 transition-all ${btnStyle}`}
+                              >
+                                <span className="font-black flex-shrink-0">
+                                  {String.fromCharCode(65 + optIdx)}.
+                                </span>
+                                <span>{opt}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {isAnswered && (
+                          <div
+                            className={`mt-3 p-3 rounded-xl text-xs leading-relaxed border-l-4 ${
+                              isRight
+                                ? 'bg-emerald-950/40 border-emerald-400 text-emerald-100'
+                                : 'bg-red-950/40 border-red-400 text-red-100'
+                            }`}
+                          >
+                            <strong className="uppercase tracking-wider mr-1.5">
+                              {isRight ? 'Correct!' : 'Not quite:'}
+                            </strong>
+                            {q.explanation}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Modal Footer */}
             <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t border-gray-800 bg-gray-950 flex-shrink-0">
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={activeTabIndex <= 0}
-                  onClick={() => selectTheoryTab(THEORY_TABS[activeTabIndex - 1].id)}
-                  className={`px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border transition-all ${
-                    activeTabIndex > 0
-                      ? 'bg-gray-900 border-gray-700 text-gray-200 hover:border-cyan-500 cursor-pointer'
-                      : 'bg-gray-950 border-gray-800 text-gray-600 cursor-not-allowed'
-                  }`}
-                >
-                  ← Prev Tab
-                </button>
-                <button
-                  type="button"
-                  disabled={activeTabIndex >= THEORY_TABS.length - 1}
-                  onClick={() => selectTheoryTab(THEORY_TABS[activeTabIndex + 1].id)}
-                  className={`px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border transition-all ${
-                    activeTabIndex < THEORY_TABS.length - 1
-                      ? 'bg-gray-900 border-cyan-500/60 text-cyan-300 hover:bg-cyan-950 cursor-pointer'
-                      : 'bg-gray-950 border-gray-800 text-gray-600 cursor-not-allowed'
-                  }`}
-                >
-                  Next Tab →
-                </button>
+                {deckMode === 'THEORY' ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={activeTabIndex <= 0}
+                      onClick={() => selectTheoryTab(THEORY_TABS[activeTabIndex - 1].id)}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border ${
+                        activeTabIndex > 0
+                          ? 'bg-gray-900 border-gray-700 text-gray-200 hover:border-cyan-500 cursor-pointer'
+                          : 'bg-gray-950 border-gray-800 text-gray-600 cursor-not-allowed'
+                      }`}
+                    >
+                      ← Prev
+                    </button>
+                    <button
+                      type="button"
+                      disabled={activeTabIndex >= THEORY_TABS.length - 1}
+                      onClick={() => selectTheoryTab(THEORY_TABS[activeTabIndex + 1].id)}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border ${
+                        activeTabIndex < THEORY_TABS.length - 1
+                          ? 'bg-gray-900 border-cyan-500/60 text-cyan-300 hover:bg-cyan-950 cursor-pointer'
+                          : 'bg-gray-950 border-gray-800 text-gray-600 cursor-not-allowed'
+                      }`}
+                    >
+                      Next Tab →
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setDeckMode('THEORY')}
+                      className="px-4 py-2 rounded-lg bg-gray-900 border border-gray-700 text-gray-200 hover:border-cyan-500 text-xs font-bold uppercase tracking-wider cursor-pointer"
+                    >
+                      ← Back to Theory
+                    </button>
+                    {allQuizAnswered && !quizPassed && (
+                      <button
+                        type="button"
+                        onClick={handleRetryQuiz}
+                        className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold uppercase tracking-wider cursor-pointer"
+                      >
+                        ↺ Retry Quiz
+                      </button>
+                    )}
+                  </>
+                )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => setIsTheoryOpen(false)}
-                className="px-7 py-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-black font-black text-xs uppercase tracking-widest shadow-[0_0_20px_rgba(6,182,212,0.45)] transition-all cursor-pointer"
-              >
-                {phase === 'LIVE' ? 'Resume Simulation →' : 'Start Building on Canvas →'}
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setIsDeckOpen(false)}
+                  className="text-[11px] font-bold text-gray-500 hover:text-amber-300 underline underline-offset-4 transition-colors cursor-pointer"
+                >
+                  Demo Skip to Canvas
+                </button>
+
+                {deckMode === 'THEORY' ? (
+                  quizUnlocked ? (
+                    <button
+                      type="button"
+                      onClick={() => setIsDeckOpen(false)}
+                      className="px-6 py-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-black font-black text-xs uppercase tracking-widest cursor-pointer"
+                    >
+                      {phase === 'LIVE' ? 'Resume Simulation →' : 'Return to Canvas →'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setDeckMode('QUIZ')}
+                      className="px-6 py-2.5 rounded-lg bg-purple-500 hover:bg-purple-400 text-white font-black text-xs uppercase tracking-widest shadow-[0_0_20px_rgba(168,85,247,0.45)] cursor-pointer"
+                    >
+                      Take Checkpoint Quiz →
+                    </button>
+                  )
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!quizPassed && !quizUnlocked}
+                    onClick={handleLaunchCanvasFromQuiz}
+                    className={`px-6 py-2.5 rounded-lg font-black text-xs uppercase tracking-widest transition-all ${
+                      quizPassed || quizUnlocked
+                        ? 'bg-emerald-500 hover:bg-emerald-400 text-black shadow-[0_0_20px_rgba(16,185,129,0.5)] cursor-pointer'
+                        : 'bg-gray-800 border border-gray-700 text-gray-500 cursor-not-allowed'
+                    }`}
+                  >
+                    {quizPassed || quizUnlocked
+                      ? 'Launch Simulation Canvas →'
+                      : `Score ${passThreshold}/${quizQuestions.length} to Unlock`}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -1297,13 +1491,11 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-950/95 backdrop-blur-md">
           <div className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl border border-amber-500/50 bg-gray-900 shadow-[0_0_50px_rgba(245,158,11,0.25)] overflow-hidden">
             <div className="flex items-center justify-between px-6 py-4 border-b border-amber-500/20 bg-gray-950">
-              <h2 className="text-lg font-black text-amber-300 uppercase tracking-wider">
-                📋 Mission Briefing
-              </h2>
+              <h2 className="text-lg font-black text-amber-300 uppercase tracking-wider">📋 Mission Briefing</h2>
               <button
                 type="button"
                 onClick={() => setIsMissionOpen(false)}
-                className="w-8 h-8 bg-gray-800 hover:bg-red-600 text-white rounded-full flex items-center justify-center font-bold transition-all cursor-pointer"
+                className="w-8 h-8 bg-gray-800 hover:bg-red-600 text-white rounded-full flex items-center justify-center font-bold cursor-pointer"
               >
                 ✕
               </button>
@@ -1311,7 +1503,7 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
             <div className="p-7 space-y-5 overflow-y-auto flex-1">
               <div>
                 <div className="text-[10px] font-bold uppercase tracking-widest text-purple-400 mb-1">
-                  {levelConfig.topic}
+                  {levelConfig.topic} · Stage {levelConfig.stage || 1}
                 </div>
                 <h3 className="text-2xl font-black text-white">{levelConfig.title}</h3>
               </div>
@@ -1341,27 +1533,20 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-950/95 backdrop-blur-md">
           <div className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl border border-purple-500/50 bg-gray-900 shadow-[0_0_50px_rgba(168,85,247,0.28)] overflow-hidden">
             <div className="flex items-center justify-between px-6 py-4 border-b border-purple-500/20 bg-gray-950">
-              <h2 className="text-lg font-black text-purple-300 uppercase tracking-wider">
-                🎯 Learning Outcomes
-              </h2>
+              <h2 className="text-lg font-black text-purple-300 uppercase tracking-wider">🎯 Learning Outcomes</h2>
               <button
                 type="button"
                 onClick={() => setIsOutcomesOpen(false)}
-                className="w-8 h-8 bg-gray-800 hover:bg-red-600 text-white rounded-full flex items-center justify-center font-bold transition-all cursor-pointer"
+                className="w-8 h-8 bg-gray-800 hover:bg-red-600 text-white rounded-full flex items-center justify-center font-bold cursor-pointer"
               >
                 ✕
               </button>
             </div>
             <div className="p-7 space-y-4 overflow-y-auto flex-1">
-              <h3 className="text-xl font-black text-white">
-                What You Will Master in {levelConfig.title}:
-              </h3>
+              <h3 className="text-xl font-black text-white">What You Will Master:</h3>
               <ul className="space-y-3">
                 {levelConfig.learningOutcomes.map((outcome, idx) => (
-                  <li
-                    key={idx}
-                    className="flex items-start gap-3 bg-gray-950/70 p-4 rounded-xl border border-gray-800"
-                  >
+                  <li key={idx} className="flex items-start gap-3 bg-gray-950/70 p-4 rounded-xl border border-gray-800">
                     <span className="text-purple-400 font-black text-base flex-shrink-0">✦</span>
                     <span className="text-gray-300 text-sm leading-relaxed">{outcome}</span>
                   </li>
@@ -1380,6 +1565,15 @@ const GameCanvas = ({ level, onExit, onNextLevel, hasNextLevel = false }) => {
           </div>
         </div>
       )}
+
+      {/* --- CONTEXT-AWARE AI STUDY MENTOR DRAWER --- */}
+      <AiTutorDrawer
+        key={`tutor-${levelConfig.id}`}
+        levelConfig={levelConfig}
+        canvasSnapshot={canvasSnapshot}
+        isOpen={isTutorOpen}
+        onToggle={() => setIsTutorOpen((v) => !v)}
+      />
     </div>
   );
 };
